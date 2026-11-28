@@ -51,6 +51,7 @@ export const fakeProvider: Provider = {
   id: "fake",
   mode: "api",
   citations: true,
+  needsKey: false,
   unavailable() {
     return fakeAllowed() ? null : "The fake provider is for local testing only."
   },

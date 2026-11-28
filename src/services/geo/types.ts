@@ -65,6 +65,8 @@ export interface ProviderInput {
   timeoutMs: number
   /** run:promptVersion:provider:mode:replicate — what makes this request one logical request. */
   key: string
+  /** The API key, resolved by keys.ts (server environment first, then OPS). Null for providers that need none. */
+  apiKey: string | null
 }
 
 export type ProviderResult =
@@ -102,8 +104,10 @@ export interface Provider {
   mode: Mode
   /** Whether the provider marks which sources an answer cites (the citation-rate denominator). */
   citations: boolean
+  /** Whether it needs an API key (keys.ts resolves it). */
+  needsKey: boolean
   /** Why it cannot be used right now (no key, not allowed here), or null. */
-  unavailable(): string | null
+  unavailable(apiKey: string | null): string | null
   call(input: ProviderInput): Promise<ProviderResult>
 }
 

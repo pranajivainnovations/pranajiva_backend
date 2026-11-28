@@ -22,6 +22,7 @@ function scripted(results: Array<ProviderResult | (() => ProviderResult)>): Prov
     mode: "api" as const,
     citations: true,
     calls: 0,
+    needsKey: false,
     unavailable: () => null,
     async call() {
       const r = results[Math.min(p.calls, results.length - 1)]

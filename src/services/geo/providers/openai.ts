@@ -2,8 +2,9 @@ import type { Evidence, Provider, ProviderResult } from "../types"
 
 /**
  * OpenAI Responses API with the built-in web_search tool (developers.openai.com/api/docs/guides/
- * tools-web-search, read 29 Nov 2026). Its own key, GEO_OPENAI_API_KEY — never the Cake Studio or
- * Instagram key — so GEO spend can sit in its own OpenAI project with its own limit.
+ * tools-web-search, read 29 Nov 2026). Its own key — GEO_OPENAI_API_KEY on the server, or the one
+ * entered in OPS (keys.ts) — never the Cake Studio or Instagram key, so GEO spend can sit in its own
+ * OpenAI project with its own limit.
  *
  *   request   instructions + the question as input; tools [{type:"web_search", user_location}];
  *             include web_search_call.action.sources (what was retrieved, kept apart from what
@@ -16,6 +17,7 @@ import type { Evidence, Provider, ProviderResult } from "../types"
  */
 
 const URL_RESPONSES = "https://api.openai.com/v1/responses"
+const NO_KEY = "No OpenAI key for GEO: enter it in GEO → Settings, or set GEO_OPENAI_API_KEY on the server."
 
 function classify(status: number, body: any, retryAfter: string | null): ProviderResult {
   const code = String(body?.error?.code ?? body?.error?.type ?? `http_${status}`)
@@ -86,12 +88,13 @@ export const openAiProvider: Provider = {
   id: "openai",
   mode: "api",
   citations: true,
-  unavailable() {
-    return process.env.GEO_OPENAI_API_KEY ? null : "GEO_OPENAI_API_KEY is not set on the backend."
+  needsKey: true,
+  unavailable(apiKey) {
+    return apiKey ? null : NO_KEY
   },
   async call(input) {
-    const key = process.env.GEO_OPENAI_API_KEY
-    if (!key) return { ok: false, retry: "never", code: "no_key", message: "GEO_OPENAI_API_KEY is not set on the backend.", stopProvider: true }
+    const key = input.apiKey
+    if (!key) return { ok: false, retry: "never", code: "no_key", message: NO_KEY, stopProvider: true }
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), input.timeoutMs)
     let res: Response

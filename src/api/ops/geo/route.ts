@@ -2,6 +2,7 @@ import type { MedusaRequest, MedusaResponse } from "@medusajs/medusa"
 
 import { isValidOpsServiceKey, OPS_SERVICE_KEY_HEADER } from "../../../services/baker-portal/ops-service-auth"
 import { runMetrics, saveGeoSettings } from "../../../services/geo/admin"
+import { deleteKey, keyEvents, keyStatus, saveKey } from "../../../services/geo/keys"
 import { createRun, planRun } from "../../../services/geo/plan"
 import { addPrompt, addVersion, setPromptActive } from "../../../services/geo/questions"
 import { cancelRun, runGeo } from "../../../services/geo/runner"
@@ -21,6 +22,12 @@ import { isMissingSchema } from "../../../services/seo/db"
  *   run             { …preview, clientToken, confirmedMaxCost }      reserve and queue; starts sending at once
  *   cancel          { siteId, runId }                                stop what has not been sent
  *   metrics         { siteId, runId }                                the run's numbers, from its answers
+ *   key_status      {}                                               per provider: server key, OPS key or none (last 4 only),
+ *                                                                    plus who saved / replaced / removed keys and when
+ *   key_save        { provider, key }                                check (free calls only), store sealed, log who
+ *   key_delete      { provider }                                     remove the OPS key, log who
+ *
+ * A key sent to key_save is never logged, echoed or returned — only its last four characters.
  */
 
 const UUID = /^[0-9a-f-]{36}$/i
@@ -89,6 +96,16 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
       case "metrics":
         res.json(await runMetrics(id("siteId", "siteId"), id("runId", "The run")))
         return
+      case "key_status":
+        res.json({ keys: await keyStatus(), events: await keyEvents() })
+        return
+      case "key_save":
+        res.json(await saveKey(String(body.provider ?? ""), body.key, opsUserId))
+        return
+      case "key_delete":
+        await deleteKey(String(body.provider ?? ""), opsUserId)
+        res.json({ ok: true })
+        return
       default:
         res.status(400).json({ error: "Unknown action." })
     }
@@ -101,6 +118,7 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
       res.status(503).json({ error: "The GEO tables are not installed yet (backend migration 1730000000000-GeoEngine)." })
       return
     }
+    /* The message only — never the body, which may carry an API key. */
     console.error(`[ops/geo] ${body.action}: ${e instanceof Error ? e.message : e}`)
     res.status(500).json({ error: "Something went wrong on the server." })
   }

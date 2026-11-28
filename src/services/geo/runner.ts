@@ -3,6 +3,7 @@ import type { PoolClient } from "pg"
 import { seoDb } from "../seo/db"
 import { buildCitations, findBrand } from "./evidence"
 import { HELD_SQL, monthHeld } from "./plan"
+import { resolveKey } from "./keys"
 import { getProvider } from "./providers"
 import { meteredCost } from "./settings"
 import { GeoError, type ProviderResult, type RunConfig } from "./types"
@@ -139,7 +140,8 @@ async function processOne(row: any): Promise<void> {
   if (!req) return
 
   const provider = getProvider(config.provider)
-  const unavailable = provider ? provider.unavailable() : `Unknown provider ${config.provider}.`
+  const apiKey = provider?.needsKey ? (await resolveKey(provider.id))?.key ?? null : null
+  const unavailable = provider ? provider.unavailable(apiKey) : `Unknown provider ${config.provider}.`
   if (!provider || unavailable) {
     await seoDb().query(
       `UPDATE geo.requests SET state = 'failed', actual_cost = 0, error_code = 'unavailable', error = $2, finished_at = NOW(), attempt_log = attempt_log || $3::jsonb WHERE id = $1`,
@@ -161,6 +163,7 @@ async function processOne(row: any): Promise<void> {
       maxSearchCalls: config.maxSearchCalls,
       timeoutMs: config.timeoutMs,
       key: `${row.run_id}:${row.prompt_version_id}:${config.provider}:${config.mode}:${row.replicate}`,
+      apiKey,
     })
   } catch (e) {
     res = { ok: false, retry: "uncertain", code: "adapter_error", message: e instanceof Error ? e.message : String(e) }

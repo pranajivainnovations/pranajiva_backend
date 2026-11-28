@@ -178,3 +178,152 @@ describe("secrets and recorded answers", () => {
     expect(rows[0].geo.prices["openai:gpt-4.1-mini"].checkedOn).toBe("2026-11-29")
   })
 })
+
+describe("API keys entered in OPS (no key in the server environment)", () => {
+  const KEY = "sk-proj-geo-ops-entered-AbCdEfGh1234WXYZ"
+  const realFetch = global.fetch
+  type Ans = { status: number; error?: { code?: string; message?: string } }
+  const answer = (a: Ans) => ({ ok: a.status >= 200 && a.status < 300, status: a.status, headers: { get: () => null }, json: async () => (a.error ? { error: a.error } : { data: [] }) })
+  const INVALID: Ans = { status: 401, error: { code: "invalid_api_key", message: "Incorrect API key provided: sk-proj-***WXYZ." } }
+  const NO_SCOPE_401: Ans = { status: 401, error: { message: "You have insufficient permissions for this operation. Missing scopes: api.model.read." } }
+  const NO_SCOPE_403: Ans = { status: 403, error: { message: "Forbidden" } }
+  const BAD_REQUEST: Ans = { status: 400, error: { code: "missing_required_parameter", message: "Missing required parameter: 'model'." } }
+  /** models: GET /v1/models · probe: the empty POST /v1/responses · real runs answer normally. */
+  const openai = (models: Ans, probe: Ans) =>
+    (global.fetch = jest.fn(async (url: string, init: any) => {
+      if (String(url).endsWith("/v1/models")) return answer(models)
+      if (String(url).endsWith("/v1/responses") && init?.body === "{}") return answer(probe)
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({ id: "resp_k", model: "gpt-4.1-mini", status: "completed", output: [], usage: { input_tokens: 10, output_tokens: 5 } }),
+      }
+    }) as any)
+  const save = (key = KEY) => call({ action: "key_save", provider: "openai", key, opsUserId: OPS_USER })
+  const stored = async () => (await db().query(`SELECT COUNT(*)::int AS n FROM geo.provider_keys`)).rows[0].n
+  beforeEach(() => {
+    delete process.env.GEO_OPENAI_API_KEY
+    delete process.env.OPENAI_API_KEY
+    process.env.COOKIE_SECRET = "c".repeat(40)
+  })
+  afterEach(() => {
+    global.fetch = realFetch
+    delete process.env.GEO_OPENAI_API_KEY
+    delete process.env.OPENAI_API_KEY
+  })
+  const { keyStatus, resolveKey } = require("../keys")
+
+  it("without any key, OpenAI is unavailable — and the Cake Studio key is never used", async () => {
+    process.env.OPENAI_API_KEY = "sk-cake-studio-key-not-for-geo-000000"
+    await setGeo({ provider: "openai", model: "gpt-4.1-mini" })
+    const plan = await planRun({ siteId: pj, keys: ["PJ-01"] })
+    expect(plan.blockers.join(" ")).toMatch(/No OpenAI key for GEO/)
+    expect(await resolveKey("openai")).toBeNull()
+  })
+
+  it("checks only with calls that cannot be billed: GET /v1/models and an empty POST /v1/responses", async () => {
+    openai({ status: 200 }, BAD_REQUEST)
+    await save()
+    const calls = (global.fetch as jest.Mock).mock.calls
+    expect(calls).toHaveLength(2)
+    expect(calls[0][0]).toBe("https://api.openai.com/v1/models")
+    expect(calls[0][1].method).toBe("GET")
+    expect(calls[1][0]).toBe("https://api.openai.com/v1/responses")
+    expect(JSON.parse(calls[1][1].body)).toEqual({})
+  })
+
+  it("a full key that reaches the Responses API is ready; stored sealed, last four only", async () => {
+    openai({ status: 200 }, BAD_REQUEST)
+    const saved = await save()
+    expect(saved.status).toBe(200)
+    expect(saved.json).toMatchObject({ last4: "WXYZ", status: "ready", replaced: false, overriddenByEnv: false })
+    expect(JSON.stringify(saved.json)).not.toContain(KEY)
+    const { rows } = await db().query(`SELECT * FROM geo.provider_keys`)
+    expect(rows[0]).toMatchObject({ provider: "openai", last4: "WXYZ", saved_by: OPS_USER, check_status: "ready" })
+    expect(rows[0].sealed).toMatch(/^v1:/)
+    expect(JSON.stringify(rows)).not.toContain(KEY)
+  })
+
+  it("401 invalid credential rejects the key and stores nothing", async () => {
+    openai(INVALID, INVALID)
+    expect((await save()).json.error).toMatch(/rejected this key \(authentication failed\)/)
+    openai({ status: 200 }, INVALID)
+    expect((await save()).json.error).toMatch(/authentication failed/)
+    expect(await stored()).toBe(0)
+  })
+
+  it("a restricted key without List models (401 missing scopes, or 403) is NOT treated as invalid", async () => {
+    openai(NO_SCOPE_401, BAD_REQUEST)
+    expect((await save()).json).toMatchObject({ status: "restricted_ready" })
+    openai(NO_SCOPE_403, BAD_REQUEST)
+    expect((await save()).json).toMatchObject({ status: "restricted_ready", replaced: true })
+    expect((await save()).json.note).toMatch(/does not need/)
+    expect(await stored()).toBe(1)
+  })
+
+  it("a real key without Responses API permission is saved with a clear warning, not rejected", async () => {
+    openai({ status: 200 }, { status: 401, error: { message: "You have insufficient permissions for this operation. Missing scopes: api.responses.write." } })
+    const r = await save()
+    expect(r.status).toBe(200)
+    expect(r.json.status).toBe("no_responses_permission")
+    expect(r.json.note).toMatch(/Responses API/)
+    expect(r.json.note).toMatch(/“List models” is not needed/)
+    openai(NO_SCOPE_403, NO_SCOPE_403)
+    expect((await save()).json.status).toBe("no_responses_permission")
+    const status = await call({ action: "key_status", opsUserId: OPS_USER })
+    expect(status.json.keys.find((k: any) => k.provider === "openai")).toMatchObject({ source: "ops", checkStatus: "no_responses_permission" })
+  })
+
+  it("an unreachable OpenAI leaves the key saved but unchecked", async () => {
+    global.fetch = jest.fn(async () => {
+      throw new Error("ECONNRESET")
+    }) as any
+    expect((await save()).json).toMatchObject({ status: "unchecked" })
+  })
+
+  it("records who saved, replaced and removed each key — never the key", async () => {
+    const OTHER = "22222222-2222-4222-8222-222222222222"
+    openai({ status: 200 }, BAD_REQUEST)
+    await save()
+    await call({ action: "key_save", provider: "openai", key: "sk-proj-second-key-0000000000000QRST", opsUserId: OTHER })
+    expect((await call({ action: "key_delete", provider: "openai", opsUserId: OPS_USER })).status).toBe(200)
+    expect((await call({ action: "key_delete", provider: "openai", opsUserId: OPS_USER })).json.error).toMatch(/no key entered/)
+    const { rows } = await db().query(`SELECT action, last4, actor, check_status FROM geo.provider_key_events ORDER BY at`)
+    expect(rows).toEqual([
+      { action: "saved", last4: "WXYZ", actor: OPS_USER, check_status: "ready" },
+      { action: "replaced", last4: "QRST", actor: OTHER, check_status: "ready" },
+      { action: "removed", last4: "QRST", actor: OPS_USER, check_status: null },
+    ])
+    const status = await call({ action: "key_status", opsUserId: OPS_USER })
+    expect(status.json.events.map((e: any) => e.action)).toEqual(["removed", "replaced", "saved"])
+    const { rows: all } = await db().query(`SELECT json_agg(e)::text AS t FROM geo.provider_key_events e`)
+    expect(all[0].t).not.toContain(KEY)
+    expect(all[0].t).not.toContain("sk-proj-second-key")
+  })
+
+  it("uses the OPS key for runs, and the server environment wins over it", async () => {
+    openai({ status: 200 }, BAD_REQUEST)
+    await save()
+    await setGeo({ provider: "openai", model: "gpt-4.1-mini" })
+    expect((await planRun({ siteId: pj, keys: ["PJ-01"] })).ok).toBe(true)
+    await createRun({ siteId: pj, keys: ["PJ-01"], clientToken: token(), confirmedMaxCost: 9, by: "t" })
+    await runGeo()
+    const sent = (global.fetch as jest.Mock).mock.calls.find(([u, i]) => String(u).endsWith("/v1/responses") && i.body !== "{}")
+    expect(sent[1].headers.Authorization).toBe(`Bearer ${KEY}`)
+    const { rows: all } = await db().query(`SELECT (SELECT json_agg(u) FROM geo.runs u)::text || (SELECT json_agg(q) FROM geo.requests q)::text AS t`)
+    expect(all[0].t).not.toContain(KEY)
+
+    process.env.GEO_OPENAI_API_KEY = "sk-from-the-server-env-000000001111"
+    expect(await resolveKey("openai")).toEqual({ key: "sk-from-the-server-env-000000001111", source: "env" })
+    expect((await keyStatus()).find((s: any) => s.provider === "openai")).toMatchObject({ source: "env", last4: "1111" })
+  })
+
+  it("a stored key that can no longer be decrypted is reported, not used", async () => {
+    openai({ status: 200 }, BAD_REQUEST)
+    await save()
+    process.env.COOKIE_SECRET = "d".repeat(40)
+    expect(await resolveKey("openai")).toBeNull()
+    expect((await keyStatus()).find((s: any) => s.provider === "openai")).toMatchObject({ source: "none", unreadable: true })
+  })
+})

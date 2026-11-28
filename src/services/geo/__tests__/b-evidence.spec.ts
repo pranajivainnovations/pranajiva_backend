@@ -123,7 +123,7 @@ describe("OpenAI response parsing", () => {
 })
 
 describe("OpenAI adapter errors (fetch mocked — no network)", () => {
-  const input: ProviderInput = { prompt: "q", instructions: "i", model: "m", country: "IN", maxOutputTokens: 100, maxSearchCalls: 1, timeoutMs: 1000, key: "k" }
+  const input: ProviderInput = { prompt: "q", instructions: "i", model: "m", country: "IN", maxOutputTokens: 100, maxSearchCalls: 1, timeoutMs: 1000, key: "k", apiKey: "sk-test-not-real" }
   const realFetch = global.fetch
   const respond = (status: number, json: unknown, headers: Record<string, string> = {}) =>
     (global.fetch = jest.fn(async () => ({
@@ -179,12 +179,10 @@ describe("OpenAI adapter errors (fetch mocked — no network)", () => {
     expect(init.body).not.toContain("sk-test-not-real")
     expect(init.headers.Authorization).toBe("Bearer sk-test-not-real")
   })
-  it("is unavailable without its own key, and never falls back to the shared one", () => {
-    delete process.env.GEO_OPENAI_API_KEY
-    process.env.OPENAI_API_KEY = "sk-cake-studio"
-    expect(openAiProvider.unavailable()).toMatch(/GEO_OPENAI_API_KEY/)
-    delete process.env.OPENAI_API_KEY
-    process.env.GEO_OPENAI_API_KEY = "sk-test-not-real"
+  it("is unavailable without a key, and refuses to send without one", async () => {
+    expect(openAiProvider.unavailable(null)).toMatch(/No OpenAI key/)
+    expect(openAiProvider.unavailable("sk-x")).toBeNull()
+    expect(await openAiProvider.call({ ...input, apiKey: null })).toMatchObject({ ok: false, retry: "never", code: "no_key" })
   })
 })
 
@@ -194,7 +192,7 @@ function body2() {
 
 describe("fake provider", () => {
   beforeEach(resetFake)
-  const call = (prompt: string, key = "k1") => fakeProvider.call({ prompt, instructions: "", model: "fixture-v1", country: "IN", maxOutputTokens: 1, maxSearchCalls: 1, timeoutMs: 1, key })
+  const call = (prompt: string, key = "k1") => fakeProvider.call({ prompt, instructions: "", model: "fixture-v1", country: "IN", maxOutputTokens: 1, maxSearchCalls: 1, timeoutMs: 1, key, apiKey: null })
 
   it("answers deterministically by wording", async () => {
     expect(await call("What is Pranajiva?")).toMatchObject({ ok: true, status: "succeeded" })
@@ -207,12 +205,12 @@ describe("fake provider", () => {
     try {
       for (const e of ["production", "staging", ""]) {
         ;(process.env as any).NODE_ENV = e
-        expect(fakeProvider.unavailable()).toMatch(/local testing/)
+        expect(fakeProvider.unavailable(null)).toMatch(/local testing/)
         expect(() => validateGeoSettings(settings)).toThrow(/local testing/)
       }
     } finally {
       ;(process.env as any).NODE_ENV = env
     }
-    expect(fakeProvider.unavailable()).toBeNull()
+    expect(fakeProvider.unavailable(null)).toBeNull()
   })
 })

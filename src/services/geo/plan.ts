@@ -1,4 +1,5 @@
 import { seoDb } from "../seo/db"
+import { resolveKey } from "./keys"
 import { getProvider } from "./providers"
 import { INSTRUCTION, MAX_ATTEMPTS, maxCostPerRequest, priceFor, priceKey, readGeoSettings, type GeoSettings } from "./settings"
 import { GeoError, HELD_STATES, type PromptSnapshot, type RunConfig } from "./types"
@@ -157,7 +158,8 @@ export async function planRun(input: PlanInput, db: Q = seoDb()): Promise<Plan> 
   if (!s.enabled) blockers.push("GEO is switched off for this site (GEO → Settings).")
   if (!provider) blockers.push(`Unknown provider “${base.provider}”.`)
   else {
-    const why = provider.unavailable()
+    const key = provider.needsKey ? await resolveKey(provider.id) : null
+    const why = provider.unavailable(key?.key ?? null)
     if (why) blockers.push(why)
   }
   if (!price) blockers.push(`No price is recorded for ${priceKey(settingsForRun)}. Add it in GEO → Settings, with the date you checked it.`)
