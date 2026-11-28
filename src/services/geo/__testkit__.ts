@@ -1,0 +1,83 @@
+/**
+ * Test database for the GEO suites — a throwaway Postgres, never a real one:
+ *
+ *   docker run -d --name geo-test-pg -e POSTGRES_PASSWORD=geotest -e POSTGRES_DB=geo_test -p 55433:5432 postgres:16-alpine
+ *   GEO_TEST_DATABASE_URL=postgres://postgres:geotest@localhost:55433/geo_test npm run test:geo
+ *
+ * Importing this file (first, before anything that touches the pool) points DATABASE_URL at that
+ * database for the test process, and refuses any database whose name does not contain "test".
+ * Each suite rebuilds the seo + geo schemas from the real migrations.
+ */
+
+const url = process.env.GEO_TEST_DATABASE_URL
+if (!url) throw new Error("GEO_TEST_DATABASE_URL is not set. Start the throwaway database (see services/geo/__testkit__.ts).")
+if (!/test/i.test(new URL(url).pathname)) throw new Error(`Refusing to run GEO tests against "${new URL(url).pathname}": the database name must contain "test".`)
+process.env.DATABASE_URL = url
+process.env.NODE_ENV = "test"
+
+import { GEO_SCHEMA_SQL, GEO_SEED_SQL } from "../../migrations/1730000000000-GeoEngine"
+import { SEO_MONITOR_SQL } from "../../migrations/1729700000000-SeoMonitor"
+import { seoDb } from "../seo/db"
+import { resetFake } from "./providers/fake"
+import { setProviderForTests } from "./providers"
+
+export const db = () => seoDb()
+
+/** The fake provider's price (mirrors gpt-4.1-mini); production settings never carry it. */
+const FAKE_PRICE = {
+  "openai:gpt-4.1-mini": { input: 0.4, output: 1.6, perSearchCall: 10, searchBlockTokens: 8000, checkedOn: "2026-11-29", source: "developers.openai.com/api/docs/pricing" },
+  "fake:fixture-v1": { input: 0.4, output: 1.6, perSearchCall: 10, searchBlockTokens: 8000, checkedOn: "2026-11-29", source: "Fake provider (local tests only)" },
+}
+
+/** Fresh schemas: the real SEO migration (sites), then the GEO migration and its seed. */
+export async function rebuild(): Promise<void> {
+  await db().query(`DROP SCHEMA IF EXISTS geo CASCADE; DROP SCHEMA IF EXISTS seo CASCADE;`)
+  await db().query(SEO_MONITOR_SQL)
+  await db().query(GEO_SCHEMA_SQL)
+  await db().query(GEO_SEED_SQL)
+}
+
+/** Between tests: empty the measurements, keep the seeded questions as they were. */
+export async function reset(geo: Record<string, unknown> = {}): Promise<void> {
+  await db().query(`TRUNCATE geo.citations, geo.requests, geo.runs, geo.prompt_versions, geo.prompts, geo.competitors`)
+  await db().query(`UPDATE seo.sites SET settings = settings - 'geo'`)
+  await db().query(GEO_SEED_SQL)
+  await setGeo(geo)
+  resetFake()
+  setProviderForTests("openai", null)
+  setProviderForTests("fake", null)
+}
+
+/** The seeded settings, switched on with the fake provider, plus overrides. */
+export async function setGeo(overrides: Record<string, unknown> = {}): Promise<void> {
+  await db().query(
+    `UPDATE seo.sites SET settings = jsonb_set(settings, '{geo}', (settings->'geo') || $1::jsonb) WHERE slug = 'pranajiva'`,
+    [
+      JSON.stringify({
+        enabled: true,
+        provider: "fake",
+        model: "fixture-v1",
+        prices: { ...FAKE_PRICE, ...((overrides.prices as object) ?? {}) },
+        ...Object.fromEntries(Object.entries(overrides).filter(([k]) => k !== "prices")),
+      }),
+    ]
+  )
+}
+
+export async function siteId(slug = "pranajiva"): Promise<string> {
+  const { rows } = await db().query(`SELECT id FROM seo.sites WHERE slug = $1`, [slug])
+  return rows[0].id
+}
+
+let n = 0
+/** A preview token, as OPS would send with the confirmation. */
+export const token = () => `00000000-0000-4000-8000-${String(++n).padStart(12, "0")}`
+
+/** Make every waiting retry due now (instead of waiting out the backoff). */
+export async function makeDue(): Promise<void> {
+  await db().query(`UPDATE geo.requests SET not_before = NOW() WHERE state = 'retry_wait'`)
+}
+
+export async function close(): Promise<void> {
+  await db().end()
+}

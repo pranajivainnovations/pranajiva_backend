@@ -1,0 +1,154 @@
+import { fakeAllowed } from "./providers/fake"
+import { GeoError, type Price, type ProviderId, type Usage } from "./types"
+
+/**
+ * A site's GEO settings live in its existing SEO settings (seo.sites.settings.geo) — the same
+ * record that holds the IndexNow key. API keys never do: they are server environment variables.
+ *
+ * Fail closed: switched off, no price for the chosen model, or no caps → nothing can run.
+ */
+
+export interface GeoSettings {
+  enabled: boolean
+  provider: ProviderId
+  model: string
+  /** How many times each question is asked per run (a question may override it). */
+  repeats: number
+  country: string
+  language: string
+  monthlyCapUsd: number
+  runCapUsd: number
+  maxOutputTokens: number
+  maxSearchCalls: number
+  /** Input tokens one request is assumed to use at most, for the reservation (search content included where billed that way). */
+  maxInputTokens: number
+  timeoutMs: number
+  brandDomains: string[]
+  brandAliases: string[]
+  /** "provider:model" → price, with the date it was checked. */
+  prices: Record<string, Price>
+}
+
+/** The same words for every question, branded or not, recorded with its version on every run. */
+export const INSTRUCTION = {
+  version: "neutral-v1",
+  text: "Answer the question naturally, as you would for anyone asking it. Search the web where it helps, and cite your sources.",
+}
+
+export const MAX_ATTEMPTS = 3
+
+const PROVIDERS: ProviderId[] = ["openai", "fake"]
+
+const DEFAULTS: GeoSettings = {
+  enabled: false,
+  provider: "openai",
+  model: "gpt-4.1-mini",
+  repeats: 1,
+  country: "IN",
+  language: "en",
+  monthlyCapUsd: 0,
+  runCapUsd: 0,
+  maxOutputTokens: 1500,
+  maxSearchCalls: 3,
+  maxInputTokens: 30000,
+  timeoutMs: 90000,
+  brandDomains: [],
+  brandAliases: [],
+  prices: {},
+}
+
+const num = (v: unknown, d: number) => (typeof v === "number" && Number.isFinite(v) ? v : d)
+const strs = (v: unknown) => (Array.isArray(v) ? v.map((x) => String(x).trim()).filter(Boolean) : [])
+
+export function normalizeDomain(d: string): string {
+  return d
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, "")
+    .replace(/\/.*$/, "")
+    .replace(/^www\./, "")
+    .replace(/\.$/, "")
+}
+
+/** Whatever is stored, read with defaults. Never throws. */
+export function readGeoSettings(raw: unknown): GeoSettings {
+  const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, any>
+  const prices: Record<string, Price> = {}
+  if (r.prices && typeof r.prices === "object") {
+    for (const [k, p] of Object.entries(r.prices as Record<string, any>)) {
+      if (!p || typeof p !== "object") continue
+      prices[k] = {
+        input: num(p.input, NaN),
+        output: num(p.output, NaN),
+        perSearchCall: num(p.perSearchCall, NaN),
+        searchBlockTokens: num(p.searchBlockTokens, 0),
+        checkedOn: String(p.checkedOn ?? ""),
+        source: String(p.source ?? ""),
+      }
+    }
+  }
+  return {
+    enabled: r.enabled === true,
+    provider: PROVIDERS.includes(r.provider) ? r.provider : DEFAULTS.provider,
+    model: typeof r.model === "string" && r.model.trim() ? r.model.trim() : DEFAULTS.model,
+    repeats: Math.round(num(r.repeats, DEFAULTS.repeats)),
+    country: typeof r.country === "string" && /^[A-Z]{2}$/.test(r.country) ? r.country : DEFAULTS.country,
+    language: typeof r.language === "string" && r.language ? r.language : DEFAULTS.language,
+    monthlyCapUsd: num(r.monthlyCapUsd, 0),
+    runCapUsd: num(r.runCapUsd, 0),
+    maxOutputTokens: Math.round(num(r.maxOutputTokens, DEFAULTS.maxOutputTokens)),
+    maxSearchCalls: Math.round(num(r.maxSearchCalls, DEFAULTS.maxSearchCalls)),
+    maxInputTokens: Math.round(num(r.maxInputTokens, DEFAULTS.maxInputTokens)),
+    timeoutMs: Math.round(num(r.timeoutMs, DEFAULTS.timeoutMs)),
+    brandDomains: strs(r.brandDomains).map(normalizeDomain),
+    brandAliases: strs(r.brandAliases),
+    prices,
+  }
+}
+
+const priceOk = (p: Price | undefined): p is Price =>
+  !!p && [p.input, p.output, p.perSearchCall, p.searchBlockTokens].every((n) => Number.isFinite(n) && n >= 0) && /^\d{4}-\d{2}-\d{2}$/.test(p.checkedOn)
+
+/** Settings from the OPS form, checked. Throws GeoError with a message a person can act on. */
+export function validateGeoSettings(input: unknown): GeoSettings {
+  const s = readGeoSettings(input)
+  const raw = (input ?? {}) as Record<string, any>
+  if (!PROVIDERS.includes(raw.provider)) throw new GeoError("Choose a provider.")
+  if (raw.provider === "fake" && !fakeAllowed()) throw new GeoError("The fake provider is for local testing only.")
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{1,63}$/.test(s.model)) throw new GeoError("The model name is not valid.")
+  if (s.repeats < 1 || s.repeats > 5) throw new GeoError("Repeats must be between 1 and 5.")
+  if (!(s.monthlyCapUsd >= 0 && s.monthlyCapUsd <= 500)) throw new GeoError("The monthly cap must be between $0 and $500.")
+  if (!(s.runCapUsd >= 0 && s.runCapUsd <= s.monthlyCapUsd)) throw new GeoError("The per-run cap must be between $0 and the monthly cap.")
+  if (s.maxOutputTokens < 200 || s.maxOutputTokens > 8000) throw new GeoError("Maximum answer length must be 200–8,000 tokens.")
+  if (s.maxSearchCalls < 1 || s.maxSearchCalls > 10) throw new GeoError("Searches per answer must be 1–10.")
+  if (s.maxInputTokens < 1000 || s.maxInputTokens > 200000) throw new GeoError("Assumed input tokens must be 1,000–200,000.")
+  if (s.timeoutMs < 10000 || s.timeoutMs > 300000) throw new GeoError("The timeout must be 10–300 seconds.")
+  if (!s.brandDomains.length || s.brandDomains.some((d) => !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(d))) throw new GeoError("Add the site's own domain(s), e.g. pranajiva.in.")
+  if (!s.brandAliases.length) throw new GeoError("Add at least one brand name to look for.")
+  for (const [k, p] of Object.entries(s.prices)) if (!priceOk(p)) throw new GeoError(`The price for ${k} is incomplete (input, output, per search call and the date it was checked).`)
+  return s
+}
+
+export const priceKey = (s: Pick<GeoSettings, "provider" | "model">) => `${s.provider}:${s.model}`
+
+export function priceFor(s: GeoSettings): Price | null {
+  const p = s.prices[priceKey(s)]
+  return priceOk(p) ? p : null
+}
+
+const round6 = (n: number) => Math.round(n * 1e6) / 1e6
+
+/** The most one request can cost under these limits — what is reserved before it is sent. */
+export function maxCostPerRequest(
+  s: Pick<GeoSettings, "maxInputTokens" | "maxOutputTokens" | "maxSearchCalls">,
+  p: Price
+): number {
+  const input = s.maxInputTokens + s.maxSearchCalls * p.searchBlockTokens
+  return round6((input * p.input) / 1e6 + (s.maxOutputTokens * p.output) / 1e6 + (s.maxSearchCalls * p.perSearchCall) / 1000)
+}
+
+/** What a request actually cost, from the usage the provider reported. */
+export function meteredCost(u: Usage, p: Price): number {
+  const input = u.inputTokens + u.searchCalls * p.searchBlockTokens
+  return round6((input * p.input) / 1e6 + (u.outputTokens * p.output) / 1e6 + (u.searchCalls * p.perSearchCall) / 1000)
+}

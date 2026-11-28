@@ -1,0 +1,107 @@
+import type { MedusaRequest, MedusaResponse } from "@medusajs/medusa"
+
+import { isValidOpsServiceKey, OPS_SERVICE_KEY_HEADER } from "../../../services/baker-portal/ops-service-auth"
+import { runMetrics, saveGeoSettings } from "../../../services/geo/admin"
+import { createRun, planRun } from "../../../services/geo/plan"
+import { addPrompt, addVersion, setPromptActive } from "../../../services/geo/questions"
+import { cancelRun, runGeo } from "../../../services/geo/runner"
+import { GeoError } from "../../../services/geo/types"
+import { isMissingSchema } from "../../../services/seo/db"
+
+/**
+ * POST /ops/geo — every write (and the computed reads) of OPS → Search & AI → GEO. OPS reads the
+ * `geo` tables itself. Same service key and operator ID as /ops/seo; every action is scoped to the
+ * site it names.
+ *
+ *   settings_save   { siteId, geo }                                  settings.geo of that site
+ *   prompt_add      { siteId, key, category, text, branded }         a new question (version 1)
+ *   prompt_version  { siteId, promptId, text, branded?, repeats? }   new wording → version n+1
+ *   prompt_toggle   { siteId, promptId, active }
+ *   preview         { siteId, keys?, repeats?, retryOf?, requestIds? }   requests, maximum cost, budget, blockers
+ *   run             { …preview, clientToken, confirmedMaxCost }      reserve and queue; starts sending at once
+ *   cancel          { siteId, runId }                                stop what has not been sent
+ *   metrics         { siteId, runId }                                the run's numbers, from its answers
+ */
+
+const UUID = /^[0-9a-f-]{36}$/i
+
+const list = (v: unknown) => (Array.isArray(v) ? v.map(String).filter(Boolean) : null)
+
+export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<void> {
+  if (!isValidOpsServiceKey(req.headers[OPS_SERVICE_KEY_HEADER] as string | undefined)) {
+    res.status(401).json({ error: "Unauthorized." })
+    return
+  }
+  const body = (req.body ?? {}) as Record<string, any>
+  const opsUserId = String(body.opsUserId ?? "")
+  if (!UUID.test(opsUserId)) {
+    res.status(400).json({ error: "opsUserId is required." })
+    return
+  }
+  const id = (field: string, label: string) => {
+    const v = String(body[field] ?? "")
+    if (!UUID.test(v)) throw new GeoError(`${label} is missing.`)
+    return v
+  }
+  const planInput = () => {
+    const requestIds = list(body.requestIds)
+    if (requestIds?.some((r) => !UUID.test(r))) throw new GeoError("A request ID is not valid.")
+    return {
+      siteId: id("siteId", "siteId"),
+      keys: list(body.keys),
+      repeats: body.repeats == null || body.repeats === "" ? null : Number(body.repeats),
+      retryOf: body.retryOf ? id("retryOf", "The run to retry") : null,
+      requestIds,
+    }
+  }
+
+  try {
+    switch (body.action) {
+      case "settings_save":
+        await saveGeoSettings(id("siteId", "siteId"), body.geo)
+        res.json({ ok: true })
+        return
+      case "prompt_add":
+        res.json(await addPrompt(id("siteId", "siteId"), body, opsUserId))
+        return
+      case "prompt_version":
+        res.json(await addVersion(id("siteId", "siteId"), id("promptId", "The question"), body, opsUserId))
+        return
+      case "prompt_toggle":
+        await setPromptActive(id("siteId", "siteId"), id("promptId", "The question"), Boolean(body.active))
+        res.json({ ok: true })
+        return
+      case "preview": {
+        const plan = await planRun(planInput())
+        const { config, ...shown } = plan
+        res.json({ ...shown, instruction: config?.instruction ?? null })
+        return
+      }
+      case "run": {
+        const out = await createRun({ ...planInput(), clientToken: String(body.clientToken ?? ""), confirmedMaxCost: Number(body.confirmedMaxCost), by: opsUserId })
+        void runGeo().catch((e) => console.error(`[ops/geo] runner: ${e instanceof Error ? e.message : e}`))
+        res.json(out)
+        return
+      }
+      case "cancel":
+        res.json(await cancelRun(id("siteId", "siteId"), id("runId", "The run"), opsUserId))
+        return
+      case "metrics":
+        res.json(await runMetrics(id("siteId", "siteId"), id("runId", "The run")))
+        return
+      default:
+        res.status(400).json({ error: "Unknown action." })
+    }
+  } catch (e) {
+    if (e instanceof GeoError) {
+      res.status(400).json({ error: e.message })
+      return
+    }
+    if (isMissingSchema(e)) {
+      res.status(503).json({ error: "The GEO tables are not installed yet (backend migration 1730000000000-GeoEngine)." })
+      return
+    }
+    console.error(`[ops/geo] ${body.action}: ${e instanceof Error ? e.message : e}`)
+    res.status(500).json({ error: "Something went wrong on the server." })
+  }
+}
