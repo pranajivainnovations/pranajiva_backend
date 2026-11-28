@@ -1,4 +1,4 @@
-import { buildCitations, citesOwn, findBrand, isOwnedHost, normalizeUrl } from "../evidence"
+import { buildCitations, citesOwn, classifyBrand, findBrand, isOwnedHost, normalizeUrl } from "../evidence"
 import { fakeProvider, resetFake } from "../providers/fake"
 import { parseOpenAiResponse } from "../providers/openai"
 import { validateGeoSettings } from "../settings"
@@ -123,7 +123,7 @@ describe("OpenAI response parsing", () => {
 })
 
 describe("OpenAI adapter errors (fetch mocked — no network)", () => {
-  const input: ProviderInput = { prompt: "q", instructions: "i", model: "m", country: "IN", maxOutputTokens: 100, maxSearchCalls: 1, timeoutMs: 1000, key: "k", apiKey: "sk-test-not-real" }
+  const input: ProviderInput = { prompt: "q", instructions: "i", model: "m", country: "IN", maxOutputTokens: 100, maxSearchCalls: 1, timeoutMs: 1000, key: "k", apiKey: "sk-test-not-real", searchMode: "auto" }
   const realFetch = global.fetch
   const respond = (status: number, json: unknown, headers: Record<string, string> = {}) =>
     (global.fetch = jest.fn(async () => ({
@@ -175,9 +175,15 @@ describe("OpenAI adapter errors (fetch mocked — no network)", () => {
       max_output_tokens: 100,
       max_tool_calls: 1,
       store: false,
+      tool_choice: "auto",
     })
     expect(init.body).not.toContain("sk-test-not-real")
     expect(init.headers.Authorization).toBe("Bearer sk-test-not-real")
+  })
+  it("requires a web search when the run's search mode is required", async () => {
+    respond(200, body2())
+    await openAiProvider.call({ ...input, searchMode: "required" })
+    expect(JSON.parse((global.fetch as jest.Mock).mock.calls[0][1].body).tool_choice).toBe("required")
   })
   it("is unavailable without a key, and refuses to send without one", async () => {
     expect(openAiProvider.unavailable(null)).toMatch(/No OpenAI key/)
@@ -192,7 +198,7 @@ function body2() {
 
 describe("fake provider", () => {
   beforeEach(resetFake)
-  const call = (prompt: string, key = "k1") => fakeProvider.call({ prompt, instructions: "", model: "fixture-v1", country: "IN", maxOutputTokens: 1, maxSearchCalls: 1, timeoutMs: 1, key, apiKey: null })
+  const call = (prompt: string, key = "k1") => fakeProvider.call({ prompt, instructions: "", model: "fixture-v1", country: "IN", maxOutputTokens: 1, maxSearchCalls: 1, timeoutMs: 1, key, apiKey: null, searchMode: "auto" })
 
   it("answers deterministically by wording", async () => {
     expect(await call("What is Pranajiva?")).toMatchObject({ ok: true, status: "succeeded" })
@@ -212,5 +218,43 @@ describe("fake provider", () => {
       ;(process.env as any).NODE_ENV = env
     }
     expect(fakeProvider.unavailable(null)).toBeNull()
+  })
+})
+
+describe("brand entity — the brand, or just the word?", () => {
+  const A = ["PranaJiva", "Prana Jiva"]
+  const D = ["pranajiva.in"]
+  const v = (text: string, cites: Array<{ kind: "inline" | "source" | "text_link"; owned: boolean }> = []) => classifyBrand(text, A, D, cites)
+
+  it("reads a Buddhist/Sanskrit term as another meaning, not the brand", () => {
+    expect(v("Pranajiva is a term in Buddhist philosophy referring to the life force of a living being.").entity).toBe("other")
+    expect(v("In Sanskrit, prana jiva literally means the vital force of the soul.").entity).toBe("other")
+  })
+  it("recognises the brand from company context, an own citation, or the domain in the text", () => {
+    expect(v("PranaJiva is an Indian wellness brand that sells herbal hair wash powders online.").entity).toBe("brand")
+    expect(v("Pranajiva offers ubtan and Abhyanga oils, priced under ₹500.").entity).toBe("brand")
+    expect(v("Pranajiva is a term for life force.", [{ kind: "inline", owned: true }]).entity).toBe("brand")
+    expect(v("You can read about it at pranajiva.in, which explains the concept.").entity).toBe("brand")
+  })
+  it("a retrieved-but-uncited own page is not proof", () => {
+    expect(v("Pranajiva is a Buddhist concept.", [{ kind: "source", owned: true }]).entity).toBe("other")
+  })
+  it("is unclear when the sentence mixes both, or has no context at all", () => {
+    expect(v("Pranajiva may refer to a Sanskrit term or to an Indian brand.").entity).toBe("unclear")
+    expect(v("Pranajiva.").entity).toBe("unclear")
+  })
+  it("one clear brand sentence is enough, even if another sentence explains the word", () => {
+    const r = v("The name Pranajiva comes from a Sanskrit term for life force. Pranajiva sells traditional herbal powders.")
+    expect(r.entity).toBe("brand")
+    expect(r.signals.occurrences).toBe(2)
+    expect(r.signals.brandWords).toContain("sells")
+    expect(r.signals.conceptWords).toContain("term")
+  })
+  it("gives no verdict when the name does not appear — even if the site is cited", () => {
+    expect(v("Reetha and shikakai are traditional cleansers.").entity).toBeNull()
+    expect(v("Reetha and shikakai are traditional cleansers.", [{ kind: "inline", owned: true }]).entity).toBeNull()
+  })
+  it("does not treat lookalike domains in the text as the brand", () => {
+    expect(v("Pranajiva is a concept; see pranajiva.in.example.com.").entity).toBe("other")
   })
 })

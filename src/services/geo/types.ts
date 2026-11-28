@@ -67,6 +67,8 @@ export interface ProviderInput {
   key: string
   /** The API key, resolved by keys.ts (server environment first, then OPS). Null for providers that need none. */
   apiKey: string | null
+  /** required: the provider must search before answering; auto: it decides. */
+  searchMode: "required" | "auto"
 }
 
 export type ProviderResult =
@@ -132,6 +134,8 @@ export interface RunConfig {
   brandAliases: string[]
   instruction: { version: string; text: string }
   citationsSupported: boolean
+  /** Absent on runs made before 29 Nov 2026, which let the engine decide ("auto"). */
+  searchMode?: "required" | "auto"
 }
 
 export interface PromptSnapshot {

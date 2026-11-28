@@ -97,3 +97,85 @@ export function buildCitations(answer: string, evidence: Evidence[], domains: st
 
 /** The one thing the citation rate counts: an inline citation to one of the site's own domains. */
 export const citesOwn = (rows: Array<Pick<CitationRow, "kind" | "owned">>) => rows.some((c) => c.kind === "inline" && c.owned)
+
+/* ── Is it the brand, or just the word? ─────────────────────────────────────────────────────────
+
+   A keyword hit only says the letters appear. "Pranajiva" is also read as a Sanskrit/Buddhist
+   term, so each answer gets an entity verdict, from evidence in the answer itself:
+
+     brand    an own domain is cited inline or written in the text, or at least one sentence naming
+              it talks about a company (brand, products, shop, buy, founded, ₹…) and not a concept
+     other    every sentence naming it talks about a concept (term, Buddhist, philosophy, soul…)
+              and none about a company, and no own domain anywhere
+     unclear  anything else — counted as "needs review", never as a mention
+
+   Only "brand" counts as a mention. A person can overrule any verdict (geo.corrections). */
+
+export const ENTITY_VERSION = "entity-v1"
+export type BrandEntity = "brand" | "other" | "unclear"
+
+const BRAND_WORDS =
+  /\b(brand|brands|company|business|start-?up|products?|shop|store|stockists?|buy|purchase|sells?|selling|sold|online|website|founded|founder|d2c|label|offers?|offering|range|prices?|priced|packag\w*|customers?|orders?|e-?commerce|deliver\w*|available (?:on|at|from)|formulations?)\b|₹|\brs\.?\s?\d/gi
+const CONCEPT_WORDS =
+  /\b(buddhis\w*|hindu\w*|jain\w*|sanskrit|pali|philosoph\w*|spiritual\w*|concept|doctrine|term|terminology|notion|soul|life[- ]force|vital (?:force|energy|principle)|refers? to|meaning|literally|etymolog\w*|scriptures?|metaphysic\w*|deity|cosmolog\w*)\b/gi
+
+export interface BrandSignals {
+  occurrences: number
+  ownCited: boolean
+  ownInText: boolean
+  brandWords: string[]
+  conceptWords: string[]
+}
+
+/** Every whole-word occurrence of any alias, on the NFKC-normalised text. */
+export function findAllBrand(text: string, aliases: string[]): Array<{ start: number; end: number }> {
+  const t = text.normalize("NFKC")
+  const out: Array<{ start: number; end: number }> = []
+  for (const alias of aliases) {
+    const a = alias.normalize("NFKC").trim()
+    if (!a) continue
+    const re = new RegExp(`(?<![\\p{L}\\p{N}])${a.split(/\s+/).map(escape).join("\\s*")}(?![\\p{L}\\p{N}])`, "giu")
+    for (const m of t.matchAll(re)) out.push({ start: m.index ?? 0, end: (m.index ?? 0) + m[0].length })
+  }
+  return out.sort((x, y) => x.start - y.start).filter((o, i, all) => i === 0 || o.start >= all[i - 1].end)
+}
+
+function sentenceAround(t: string, start: number, end: number): string {
+  let a = start
+  while (a > 0 && !/[.!?\n]/.test(t[a - 1])) a--
+  let b = end
+  while (b < t.length && !/[.!?\n]/.test(t[b])) b++
+  return t.slice(a, b + 1)
+}
+
+const words = (s: string, re: RegExp) => [...new Set([...s.matchAll(re)].map((m) => m[0].toLowerCase()))]
+
+export function classifyBrand(
+  text: string,
+  aliases: string[],
+  domains: string[],
+  citations: Array<Pick<CitationRow, "kind" | "owned">>
+): { entity: BrandEntity | null; signals: BrandSignals } {
+  const t = (text ?? "").normalize("NFKC")
+  const occ = findAllBrand(t, aliases)
+  const ownCited = citesOwn(citations)
+  const ownInText = domains.some((d) => new RegExp(`(?<![\\w.-])(?:www\\.)?${escape(normalizeDomain(d))}(?![\\w-]|\\.[\\w-])`, "i").test(t))
+  const brandWords = new Set<string>()
+  const conceptWords = new Set<string>()
+  let anyBrandOnly = false
+  let allConceptOnly = occ.length > 0
+  for (const o of occ) {
+    const s = sentenceAround(t, o.start, o.end)
+    const b = words(s, BRAND_WORDS)
+    const c = words(s, CONCEPT_WORDS)
+    b.forEach((w) => brandWords.add(w))
+    c.forEach((w) => conceptWords.add(w))
+    if (b.length && !c.length) anyBrandOnly = true
+    if (!(c.length && !b.length)) allConceptOnly = false
+  }
+  const signals: BrandSignals = { occurrences: occ.length, ownCited, ownInText, brandWords: [...brandWords], conceptWords: [...conceptWords] }
+  /* Not named at all: no verdict. A citation without the name is counted as a citation, not a mention. */
+  if (!occ.length) return { entity: null, signals }
+  const entity: BrandEntity = ownCited || ownInText || anyBrandOnly ? "brand" : allConceptOnly ? "other" : "unclear"
+  return { entity, signals }
+}

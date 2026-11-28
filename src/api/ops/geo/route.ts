@@ -1,7 +1,8 @@
 import type { MedusaRequest, MedusaResponse } from "@medusajs/medusa"
 
 import { isValidOpsServiceKey, OPS_SERVICE_KEY_HEADER } from "../../../services/baker-portal/ops-service-auth"
-import { runMetrics, saveGeoSettings } from "../../../services/geo/admin"
+import { backfillEntities, reviewBrand, runMetrics, saveGeoSettings } from "../../../services/geo/admin"
+import { attachScreenshot, captureAnswer, closeCapture, startCapture, voidCapture } from "../../../services/geo/capture"
 import { deleteKey, keyEvents, keyStatus, saveKey } from "../../../services/geo/keys"
 import { createRun, planRun } from "../../../services/geo/plan"
 import { addPrompt, addVersion, setPromptActive } from "../../../services/geo/questions"
@@ -22,6 +23,13 @@ import { isMissingSchema } from "../../../services/seo/db"
  *   run             { …preview, clientToken, confirmedMaxCost }      reserve and queue; starts sending at once
  *   cancel          { siteId, runId }                                stop what has not been sent
  *   metrics         { siteId, runId }                                the run's numbers, from its answers
+ *   brand_review    { siteId, requestId, value: brand|other, reason? } a person's verdict on one answer (kept; latest counts)
+ *   backfill        { siteId, runId }                                give older answers the current brand verdict
+ *   capture_start   { siteId, app, keys?, note? }                    a capture session for a consumer app (nothing sent, nothing spent)
+ *   capture_save    { siteId, runId, key, answer, model?, observedAt?, searched?, sourcesShown?, sources?, note? }
+ *   capture_attach  { siteId, requestId, key, contentType, bytes, sha256 }   record a screenshot OPS stored privately
+ *   capture_void    { siteId, requestId, reason }                    void a mistaken capture (kept, recorded)
+ *   capture_close   { siteId, runId }
  *   key_status      {}                                               per provider: server key, OPS key or none (last 4 only),
  *                                                                    plus who saved / replaced / removed keys and when
  *   key_save        { provider, key }                                check (free calls only), store sealed, log who
@@ -93,8 +101,31 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
       case "cancel":
         res.json(await cancelRun(id("siteId", "siteId"), id("runId", "The run"), opsUserId))
         return
+      case "brand_review":
+        await reviewBrand(id("siteId", "siteId"), id("requestId", "The answer"), body.value, body.reason, opsUserId)
+        res.json({ ok: true })
+        return
+      case "backfill":
+        res.json({ updated: await backfillEntities(id("siteId", "siteId"), id("runId", "The run")) })
+        return
       case "metrics":
         res.json(await runMetrics(id("siteId", "siteId"), id("runId", "The run")))
+        return
+      case "capture_start":
+        res.json(await startCapture(id("siteId", "siteId"), body, opsUserId))
+        return
+      case "capture_save":
+        res.json(await captureAnswer(id("siteId", "siteId"), id("runId", "The capture session"), body, opsUserId))
+        return
+      case "capture_attach":
+        res.json(await attachScreenshot(id("siteId", "siteId"), id("requestId", "The answer"), body, opsUserId))
+        return
+      case "capture_void":
+        await voidCapture(id("siteId", "siteId"), id("requestId", "The answer"), body.reason, opsUserId)
+        res.json({ ok: true })
+        return
+      case "capture_close":
+        res.json(await closeCapture(id("siteId", "siteId"), id("runId", "The capture session")))
         return
       case "key_status":
         res.json({ keys: await keyStatus(), events: await keyEvents() })

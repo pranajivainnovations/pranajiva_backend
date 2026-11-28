@@ -327,3 +327,43 @@ describe("API keys entered in OPS (no key in the server environment)", () => {
     expect((await keyStatus()).find((s: any) => s.provider === "openai")).toMatchObject({ source: "none", unreadable: true })
   })
 })
+
+describe("a person's brand verdict", () => {
+  const PJ20 = async () => {
+    const r = await createRun({ siteId: pj, keys: ["PJ-20", "PJ-01"], clientToken: token(), confirmedMaxCost: 9, by: "t" })
+    await runGeo()
+    const { rows } = await db().query(
+      `SELECT r.id, r.brand_entity, r.brand_mentioned FROM geo.requests r JOIN geo.prompt_versions v ON v.id = r.prompt_version_id JOIN geo.prompts p ON p.id = v.prompt_id
+        WHERE r.run_id = $1 AND p.key = 'PJ-20'`,
+      [r.runId]
+    )
+    return { runId: r.runId, req: rows[0] }
+  }
+
+  it("overrules the automatic verdict, is recorded, and leaves the answer and the automatic verdict as they were", async () => {
+    const { runId, req } = await PJ20()
+    expect(req).toMatchObject({ brand_entity: "other", brand_mentioned: true })
+    expect((await runMetrics(pj, runId)).nonBranded.mention.num).toBe(0)
+
+    const r = await call({ action: "brand_review", siteId: pj, requestId: req.id, value: "brand", reason: "Testing", opsUserId: OPS_USER })
+    expect(r.status).toBe(200)
+    expect((await runMetrics(pj, runId)).nonBranded.mention.num).toBe(1)
+    const { rows } = await db().query(`SELECT r.brand_entity, c.from_value, c.to_value, c.actor, c.reason FROM geo.requests r JOIN geo.corrections c ON c.request_id = r.id WHERE r.id = $1`, [req.id])
+    expect(rows[0]).toEqual({ brand_entity: "other", from_value: "other", to_value: "brand", actor: OPS_USER, reason: "Testing" })
+    await expect(db().query(`UPDATE geo.corrections SET to_value = 'other'`)).rejects.toThrow(/not allowed/)
+    expect((await call({ action: "brand_review", siteId: pj, requestId: req.id, value: "brand", opsUserId: OPS_USER })).json.error).toMatch(/already/)
+  })
+
+  it("cannot be made on another site's answer", async () => {
+    const { req } = await PJ20()
+    expect((await call({ action: "brand_review", siteId: cf, requestId: req.id, value: "brand", opsUserId: OPS_USER })).json.error).toMatch(/not found/)
+  })
+
+  it("older answers without a verdict get one when their run is measured", async () => {
+    const { runId, req } = await PJ20()
+    await db().query(`UPDATE geo.requests SET brand_entity = NULL, extractor_version = NULL WHERE id = $1`, [req.id])
+    await runMetrics(pj, runId)
+    const { rows } = await db().query(`SELECT brand_entity, extractor_version FROM geo.requests WHERE id = $1`, [req.id])
+    expect(rows[0]).toEqual({ brand_entity: "other", extractor_version: "entity-v1" })
+  })
+})

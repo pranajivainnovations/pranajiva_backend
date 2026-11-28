@@ -102,8 +102,9 @@ async function freshPrompts(db: Q, siteId: string, keys: string[] | null, repeat
 }
 
 async function retryPrompts(db: Q, siteId: string, runId: string, requestIds: string[] | null) {
-  const { rows: run } = await db.query(`SELECT config FROM geo.runs WHERE id = $1 AND site_id = $2`, [runId, siteId])
+  const { rows: run } = await db.query(`SELECT config, trigger FROM geo.runs WHERE id = $1 AND site_id = $2`, [runId, siteId])
   if (!run[0]) throw new GeoError("That run was not found.")
+  if (run[0].trigger === "capture") throw new GeoError("Captured answers are not retried through the API; capture the question again instead.")
   const { rows } = await db.query(
     `SELECT r.id, r.replicate, p.id AS prompt_id, p.key, p.category, v.id AS version_id, v.version, v.text, v.branded
        FROM geo.requests r
@@ -137,12 +138,14 @@ export async function planRun(input: PlanInput, db: Q = seoDb()): Promise<Plan> 
   if (input.repeats != null && !(Number.isInteger(input.repeats) && input.repeats >= 1 && input.repeats <= 5)) throw new GeoError("Repeats must be 1–5.")
 
   let prompts: PromptSnapshot[]
+  let retryMode: "required" | "auto" | null = null
   let base: Pick<GeoSettings, "provider" | "model" | "maxOutputTokens" | "maxSearchCalls" | "maxInputTokens" | "timeoutMs" | "country" | "language"> = s
   if (retry) {
     const r = await retryPrompts(db, input.siteId, input.retryOf!, input.requestIds?.length ? input.requestIds : null)
     prompts = r.prompts
     /* Ask again exactly as the original run asked: same provider, model and limits; today's price and caps. */
     base = { ...s, ...r.original, provider: r.original.provider, model: r.original.model }
+    retryMode = r.original.searchMode ?? "auto"
     if (!prompts.length) blockers.push("Nothing in that run needs retrying.")
   } else {
     const keys = input.keys?.length ? input.keys.map((k) => String(k).trim().toUpperCase()) : null
@@ -196,6 +199,7 @@ export async function planRun(input: PlanInput, db: Q = seoDb()): Promise<Plan> 
           brandAliases: s.brandAliases,
           instruction: INSTRUCTION,
           citationsSupported: provider.citations,
+          searchMode: retryMode ?? s.searchMode,
         }
       : null
 

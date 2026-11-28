@@ -17,6 +17,8 @@ process.env.NODE_ENV = "test"
 
 import { GEO_SCHEMA_SQL, GEO_SEED_SQL } from "../../migrations/1730000000000-GeoEngine"
 import { GEO_KEYS_SQL } from "../../migrations/1730100000000-GeoProviderKeys"
+import { GEO_ENTITY_SQL } from "../../migrations/1730200000000-GeoEntitySearch"
+import { GEO_CAPTURE_SQL } from "../../migrations/1730300000000-GeoAppCapture"
 import { SEO_MONITOR_SQL } from "../../migrations/1729700000000-SeoMonitor"
 import { seoDb } from "../seo/db"
 import { resetFake } from "./providers/fake"
@@ -37,11 +39,13 @@ export async function rebuild(): Promise<void> {
   await db().query(GEO_SCHEMA_SQL)
   await db().query(GEO_SEED_SQL)
   await db().query(GEO_KEYS_SQL)
+  await db().query(GEO_ENTITY_SQL)
+  await db().query(GEO_CAPTURE_SQL)
 }
 
 /** Between tests: empty the measurements, keep the seeded questions as they were. */
 export async function reset(geo: Record<string, unknown> = {}): Promise<void> {
-  await db().query(`TRUNCATE geo.citations, geo.requests, geo.runs, geo.prompt_versions, geo.prompts, geo.competitors, geo.provider_keys, geo.provider_key_events`)
+  await db().query(`TRUNCATE geo.attachments, geo.corrections, geo.citations, geo.requests, geo.runs, geo.prompt_versions, geo.prompts, geo.competitors, geo.provider_keys, geo.provider_key_events`)
   await db().query(`UPDATE seo.sites SET settings = settings - 'geo'`)
   await db().query(GEO_SEED_SQL)
   await setGeo(geo)

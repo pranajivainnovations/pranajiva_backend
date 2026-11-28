@@ -107,7 +107,8 @@ export const openAiProvider: Provider = {
           instructions: input.instructions,
           input: input.prompt,
           tools: [{ type: "web_search", user_location: { type: "approximate", country: input.country } }],
-          tool_choice: "auto",
+          /* "required" makes the model call a tool — the only tool offered is web search. */
+          tool_choice: input.searchMode === "required" ? "required" : "auto",
           include: ["web_search_call.action.sources"],
           max_output_tokens: input.maxOutputTokens,
           max_tool_calls: input.maxSearchCalls,

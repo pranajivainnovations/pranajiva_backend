@@ -130,6 +130,7 @@ describe("planning", () => {
       runCapUsd: 2,
       brandDomains: ["pranajiva.in"],
       instruction: INSTRUCTION,
+      searchMode: "required",
     })
     expect(rows[0].trigger).toBe("manual")
     expect(rows[0].created_by).toBe("ops-user")

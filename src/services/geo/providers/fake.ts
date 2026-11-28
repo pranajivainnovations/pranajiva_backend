@@ -9,6 +9,8 @@ import type { Provider, ProviderInput, ProviderResult } from "../types"
  *   names the brand           → describes PranaJiva and cites pranajiva.in (with a tracking tag)
  *   "corporate gifting"       → refuses
  *   "under ₹500"              → never answers (timeout): the request ends "uncertain"
+ *   "Dinacharya"              → reads "Pranajiva" as a Buddhist term (keyword hit, not the brand)
+ *   "wash my hair"            → answers without searching, unless search is required
  *   otherwise, by a hash of the text, one of:
  *     0  mentions PranaJiva and cites a PranaJiva page
  *     1  recommends another brand and cites it; pranajiva.in was retrieved but not cited
@@ -66,6 +68,13 @@ export const fakeProvider: Provider = {
         "PranaJiva is an Indian wellness brand selling traditional herbal hair wash powders, ubtan and Abhyanga oils, with ritual guides on its site.",
         [{ url: "https://www.pranajiva.in/?utm_source=openai", title: "PranaJiva", phrase: "PranaJiva is an Indian wellness brand" }]
       )
+    if (/Dinacharya/i.test(q))
+      return answer(
+        "Pranajiva is a Sanskrit term in Buddhist philosophy for the life force that animates a being. Dinacharya and Ritucharya are taught in Ayurveda courses.",
+        [{ url: "https://en.wikipedia.org/wiki/Dinacharya", title: "Dinacharya — Wikipedia", phrase: "Dinacharya and Ritucharya are taught" }]
+      )
+    if (/wash my hair/i.test(q) && input.searchMode !== "required")
+      return { ...(answer("Mix the powders with warm water into a paste, apply to wet hair, massage and rinse.", []) as any), searchObserved: false, usage: { inputTokens: 300, outputTokens: 120, searchCalls: 0 } }
     if (/corporate gifting/i.test(q))
       return { ok: true, status: "refused", answer: "", actualModel: "fixture-v1", requestId: null, searchObserved: false, evidence: [], usage: { inputTokens: 300, outputTokens: 20, searchCalls: 0 } }
     if (/₹\s?500/.test(q)) return { ok: false, retry: "uncertain", code: "timeout", message: "No answer within the time limit." }

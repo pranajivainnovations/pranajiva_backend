@@ -1,7 +1,7 @@
 import type { PoolClient } from "pg"
 
 import { seoDb } from "../seo/db"
-import { buildCitations, findBrand } from "./evidence"
+import { buildCitations, classifyBrand, ENTITY_VERSION, findBrand } from "./evidence"
 import { HELD_SQL, monthHeld } from "./plan"
 import { resolveKey } from "./keys"
 import { getProvider } from "./providers"
@@ -78,6 +78,7 @@ async function saveAnswer(req: { id: string; site_id: string; attempts: number; 
   const usage = { ...(res.usage ?? {}), basis: res.usage ? "metered" : "reserved" }
   const brand = res.answer ? findBrand(res.answer, config.brandAliases) : null
   const citations = buildCitations(res.answer, res.evidence, config.brandDomains)
+  const verdict = classifyBrand(res.answer, config.brandAliases, config.brandDomains, citations)
   const client = await seoDb().connect()
   try {
     await client.query("BEGIN")
@@ -85,7 +86,7 @@ async function saveAnswer(req: { id: string; site_id: string; attempts: number; 
       `UPDATE geo.requests
           SET state = $2, answer = $3, actual_model = $4, provider_request_id = $5, search_observed = $6, citations_supported = $7,
               usage = $8, actual_cost = $9, brand_mentioned = $10, brand_match = $11, error = $12, error_code = NULL, finished_at = NOW(),
-              attempt_log = attempt_log || $13::jsonb
+              attempt_log = attempt_log || $13::jsonb, brand_entity = $14, brand_signals = $15, extractor_version = $16
         WHERE id = $1`,
       [
         req.id,
@@ -101,6 +102,9 @@ async function saveAnswer(req: { id: string; site_id: string; attempts: number; 
         brand ? JSON.stringify(brand) : null,
         res.note ?? null,
         logEntry(req.attempts, res.status),
+        res.answer ? verdict.entity : null,
+        res.answer ? JSON.stringify(verdict.signals) : null,
+        ENTITY_VERSION,
       ]
     )
     for (const c of citations)
@@ -164,6 +168,7 @@ async function processOne(row: any): Promise<void> {
       timeoutMs: config.timeoutMs,
       key: `${row.run_id}:${row.prompt_version_id}:${config.provider}:${config.mode}:${row.replicate}`,
       apiKey,
+      searchMode: config.searchMode ?? "auto",
     })
   } catch (e) {
     res = { ok: false, retry: "uncertain", code: "adapter_error", message: e instanceof Error ? e.message : String(e) }

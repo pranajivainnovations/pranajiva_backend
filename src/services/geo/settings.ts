@@ -27,7 +27,11 @@ export interface GeoSettings {
   brandAliases: string[]
   /** "provider:model" → price, with the date it was checked. */
   prices: Record<string, Price>
+  /** required: the engine must search the web before answering (the benchmark default); auto: it decides. */
+  searchMode: SearchMode
 }
+
+export type SearchMode = "required" | "auto"
 
 /** The same words for every question, branded or not, recorded with its version on every run. */
 export const INSTRUCTION = {
@@ -55,6 +59,7 @@ const DEFAULTS: GeoSettings = {
   brandDomains: [],
   brandAliases: [],
   prices: {},
+  searchMode: "required",
 }
 
 const num = (v: unknown, d: number) => (typeof v === "number" && Number.isFinite(v) ? v : d)
@@ -103,6 +108,7 @@ export function readGeoSettings(raw: unknown): GeoSettings {
     brandDomains: strs(r.brandDomains).map(normalizeDomain),
     brandAliases: strs(r.brandAliases),
     prices,
+    searchMode: r.searchMode === "auto" ? "auto" : "required",
   }
 }
 

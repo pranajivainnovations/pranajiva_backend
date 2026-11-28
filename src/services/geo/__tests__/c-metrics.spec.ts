@@ -6,18 +6,24 @@ import { runGeo } from "../runner"
 
 /** Suite C — metrics: exact numerators and denominators, N/A, the branded split, citation support, no mixing. */
 
-const row = (over: Partial<MetricRow>): MetricRow => ({
-  state: "succeeded",
-  provider: "openai",
-  model: "gpt-4.1-mini",
-  mode: "api",
-  branded: false,
-  hasAnswer: true,
-  brandMentioned: false,
-  citationsSupported: true,
-  citesOwn: false,
-  ...over,
-})
+const row = (over: Partial<MetricRow>): MetricRow => {
+  const r: MetricRow = {
+    state: "succeeded",
+    provider: "openai",
+    model: "gpt-4.1-mini",
+    mode: "api",
+    branded: false,
+    hasAnswer: true,
+    brandMentioned: false,
+    brandEntity: null,
+    searchObserved: true,
+    citationsSupported: true,
+    citesOwn: false,
+    ...over,
+  }
+  if (!("brandEntity" in over)) r.brandEntity = r.brandMentioned ? "brand" : null
+  return r
+}
 
 describe("computeMetrics", () => {
   /* 2 branded (both mention, one cites) · 6 non-branded usable (2 mention, 1 cites) · 1 failed · 1 refused · 1 uncertain · 1 partial without text */
@@ -48,6 +54,30 @@ describe("computeMetrics", () => {
     expect(m.nonBranded.mention).toEqual({ num: 2, den: 6, pct: 33.3 })
     expect(m.nonBranded.citation).toEqual({ num: 1, den: 5, pct: 20 })
     expect(m.gaps).toEqual({ failed: 1, refused: 1, uncertain: 1, partial: 1 })
+  })
+
+  it("counts only recognised brand mentions; other meanings and unclear ones are reported apart", () => {
+    const m = computeMetrics(
+      [
+        row({ branded: true, brandMentioned: true, brandEntity: "other" }),
+        row({ branded: true, brandMentioned: true, brandEntity: "brand" }),
+        row({ brandMentioned: true, brandEntity: "unclear" }),
+        row({ brandMentioned: true, brandEntity: "brand" }),
+        row({}),
+      ],
+      5
+    )
+    expect(m.mention).toEqual({ num: 2, den: 5, pct: 40 })
+    expect(m.review).toBe(1)
+    expect(m.otherMeaning).toBe(1)
+    expect(m.branded).toMatchObject({ mention: { num: 1, den: 2, pct: 50 }, otherMeaning: 1, review: 0 })
+    expect(m.nonBranded).toMatchObject({ mention: { num: 1, den: 3, pct: 33.3 }, otherMeaning: 0, review: 1 })
+  })
+
+  it("reports search coverage separately, with unknowns apart", () => {
+    const m = computeMetrics([row({ searchObserved: true }), row({ searchObserved: false }), row({ searchObserved: false }), row({ searchObserved: null }), row({ state: "failed", hasAnswer: false, searchObserved: null })], 5)
+    expect(m.search).toEqual({ num: 1, den: 3, pct: 33.3 })
+    expect(m.searchUnknown).toBe(1)
   })
 
   it("never turns a failure into 'not mentioned'", () => {
@@ -95,5 +125,23 @@ describe("a full fake run, counted from the database", () => {
     expect(m.nonBranded.mention.den).toBe(18)
     /* Non-branded answers that mention the brand are exactly those that cite it (fake variant 0). */
     expect(m.nonBranded.citation.num).toBe(m.nonBranded.mention.num)
+    /* PJ-20 says "Pranajiva" — but as a Buddhist term: a keyword hit, not a mention. */
+    expect(m.nonBranded.otherMeaning).toBe(1)
+    expect(m.review).toBe(0)
+    /* Search is required by default: every usable answer searched. */
+    expect(m.search).toEqual({ num: 23, den: 23, pct: 100 })
+  })
+
+  it("with search left to the engine, an answer without search shows in search coverage", async () => {
+    const { setGeo } = require("../__testkit__")
+    await setGeo({ searchMode: "auto" })
+    const run = await createRun({ siteId: site, keys: ["PJ-19", "PJ-01"], clientToken: token(), confirmedMaxCost: 2, by: "t" })
+    await runGeo()
+    await makeDue()
+    await runGeo()
+    const m = await runMetrics(site, run.runId)
+    expect(m.search).toEqual({ num: 1, den: 2, pct: 50 })
+    const { rows } = await require("../__testkit__").db().query(`SELECT config->>'searchMode' AS mode FROM geo.runs WHERE id = $1`, [run.runId])
+    expect(rows[0].mode).toBe("auto")
   })
 })
