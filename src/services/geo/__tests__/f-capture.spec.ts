@@ -58,7 +58,7 @@ describe("a captured answer", () => {
     expect(r.brandEntity).toBe("brand")
     const { rows } = await db().query(`SELECT * FROM geo.requests WHERE id = $1`, [r.requestId])
     const q = rows[0]
-    expect(q).toMatchObject({ mode: "app", provider: "chatgpt", model: "GPT-5", observer: BY, state: "succeeded", answer: BRAND, search_observed: true, citations_supported: true, brand_mentioned: true, brand_entity: "brand", extractor_version: "entity-v1" })
+    expect(q).toMatchObject({ mode: "app", provider: "chatgpt", model: "GPT-5", observer: BY, state: "succeeded", answer: BRAND, search_observed: true, citations_supported: true, brand_mentioned: true, brand_entity: "brand", extractor_version: "entity-v2" })
     expect(new Date(q.observed_at).toISOString()).toBe(seenAt)
     expect(q.answer_sha256).toBe(require("crypto").createHash("sha256").update(BRAND, "utf8").digest("hex"))
     expect(Number(q.actual_cost)).toBe(0)

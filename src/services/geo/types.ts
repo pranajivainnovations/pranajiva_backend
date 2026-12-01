@@ -37,6 +37,13 @@ export interface Evidence {
   end?: number | null
 }
 
+/** A name that is not the brand (pranajiva.com, an Italian studio): its hosts, and words that mark a sentence as being about it. */
+export interface UnrelatedEntity {
+  name: string
+  hosts: string[]
+  cues: string[]
+}
+
 /** USD. Tokens per million, search calls per thousand — the way the price pages quote them. */
 export interface Price {
   input: number
@@ -44,6 +51,11 @@ export interface Price {
   perSearchCall: number
   /** Search content billed as a fixed block of input tokens per call (OpenAI's mini models); 0 when it is in the usage already. */
   searchBlockTokens: number
+  /**
+   * The provider's reported input tokens already include the search content block, so it is not
+   * added again. Unset (false) keeps the conservative original algorithm until a bill confirms it.
+   */
+  searchTokensInUsage?: boolean
   /** YYYY-MM-DD the price page was read. */
   checkedOn: string
   source: string
@@ -132,6 +144,8 @@ export interface RunConfig {
   runCapUsd: number
   brandDomains: string[]
   brandAliases: string[]
+  /** Absent on runs made before Sprint 2; the site's current list is used for those. */
+  unrelatedEntities?: UnrelatedEntity[]
   instruction: { version: string; text: string }
   citationsSupported: boolean
   /** Absent on runs made before 29 Nov 2026, which let the engine decide ("auto"). */

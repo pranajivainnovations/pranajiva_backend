@@ -1,7 +1,7 @@
 import { seoDb } from "../seo/db"
 import { resolveKey } from "./keys"
 import { getProvider } from "./providers"
-import { INSTRUCTION, MAX_ATTEMPTS, maxCostPerRequest, priceFor, priceKey, readGeoSettings, type GeoSettings } from "./settings"
+import { INSTRUCTION, MAX_ATTEMPTS, maxCostPerRequest, PRICE_MAX_AGE_DAYS, priceFor, priceKey, priceStale, readGeoSettings, type GeoSettings } from "./settings"
 import { GeoError, HELD_STATES, type PromptSnapshot, type RunConfig } from "./types"
 
 /**
@@ -166,6 +166,7 @@ export async function planRun(input: PlanInput, db: Q = seoDb()): Promise<Plan> 
     if (why) blockers.push(why)
   }
   if (!price) blockers.push(`No price is recorded for ${priceKey(settingsForRun)}. Add it in GEO → Settings, with the date you checked it.`)
+  else if (priceStale(price)) blockers.push(`The price for ${priceKey(settingsForRun)} was checked on ${price.checkedOn}, more than ${PRICE_MAX_AGE_DAYS} days ago. Check the provider's price page and update it first.`)
   if (!(s.monthlyCapUsd > 0) || !(s.runCapUsd > 0)) blockers.push("Set a monthly cap and a per-run cap first.")
 
   const requests = prompts.reduce((n, p) => n + p.repeats, 0)
@@ -197,6 +198,7 @@ export async function planRun(input: PlanInput, db: Q = seoDb()): Promise<Plan> 
           runCapUsd: s.runCapUsd,
           brandDomains: s.brandDomains,
           brandAliases: s.brandAliases,
+          unrelatedEntities: s.unrelatedEntities,
           instruction: INSTRUCTION,
           citationsSupported: provider.citations,
           searchMode: retryMode ?? s.searchMode,

@@ -364,6 +364,6 @@ describe("a person's brand verdict", () => {
     await db().query(`UPDATE geo.requests SET brand_entity = NULL, extractor_version = NULL WHERE id = $1`, [req.id])
     await runMetrics(pj, runId)
     const { rows } = await db().query(`SELECT brand_entity, extractor_version FROM geo.requests WHERE id = $1`, [req.id])
-    expect(rows[0]).toEqual({ brand_entity: "other", extractor_version: "entity-v1" })
+    expect(rows[0]).toEqual({ brand_entity: "other", extractor_version: "entity-v2" })
   })
 })

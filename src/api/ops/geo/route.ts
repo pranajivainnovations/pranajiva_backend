@@ -1,8 +1,8 @@
 import type { MedusaRequest, MedusaResponse } from "@medusajs/medusa"
 
 import { isValidOpsServiceKey, OPS_SERVICE_KEY_HEADER } from "../../../services/baker-portal/ops-service-auth"
-import { backfillEntities, reviewBrand, runMetrics, saveGeoSettings } from "../../../services/geo/admin"
-import { attachScreenshot, captureAnswer, closeCapture, startCapture, voidCapture } from "../../../services/geo/capture"
+import { addReconciliation, backfillEntities, compareData, listReconciliations, reviewBrand, runCosts, runMetrics, saveGeoSettings } from "../../../services/geo/admin"
+import { attachScreenshot, captureAnswer, captureNoAnswer, closeCapture, correctMarket, startCapture, voidCapture } from "../../../services/geo/capture"
 import { deleteKey, keyEvents, keyStatus, saveKey } from "../../../services/geo/keys"
 import { createRun, planRun } from "../../../services/geo/plan"
 import { addPrompt, addVersion, setPromptActive } from "../../../services/geo/questions"
@@ -26,7 +26,13 @@ import { isMissingSchema } from "../../../services/seo/db"
  *   brand_review    { siteId, requestId, value: brand|other, reason? } a person's verdict on one answer (kept; latest counts)
  *   backfill        { siteId, runId }                                give older answers the current brand verdict
  *   capture_start   { siteId, app, keys?, note? }                    a capture session for a consumer app (nothing sent, nothing spent)
- *   capture_save    { siteId, runId, key, answer, model?, observedAt?, searched?, sourcesShown?, sources?, note? }
+ *   capture_save    { siteId, runId, key, answer, model?, observedAt?, searched?, sourcesStatus?, market?, sources?, note? }
+ *   capture_none    { siteId, runId, key, reason, observedAt?, model? }   the app gave no usable answer (a coverage gap)
+ *   market_correct  { siteId, requestId, value: in|elsewhere|unknown, reason }   a person's correction of a capture's market
+ *   costs           { siteId, runId }                                reserved, held, recorded and provisional cost
+ *   compare         { siteId }                                       latest run per engine and app, side by side (read-only)
+ *   recon_add       { siteId, provider, periodStart, periodEnd, periodTz?: UTC|Asia/Kolkata, amountUsd (text, full precision), searchCalls?, provenance, note? }
+ *   recon_list      { siteId }                                       provider figures beside what OPS recorded
  *   capture_attach  { siteId, requestId, key, contentType, bytes, sha256 }   record a screenshot OPS stored privately
  *   capture_void    { siteId, requestId, reason }                    void a mistaken capture (kept, recorded)
  *   capture_close   { siteId, runId }
@@ -123,6 +129,25 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
       case "capture_void":
         await voidCapture(id("siteId", "siteId"), id("requestId", "The answer"), body.reason, opsUserId)
         res.json({ ok: true })
+        return
+      case "capture_none":
+        res.json(await captureNoAnswer(id("siteId", "siteId"), id("runId", "The capture session"), body, opsUserId))
+        return
+      case "market_correct":
+        await correctMarket(id("siteId", "siteId"), id("requestId", "The answer"), body.value, body.reason, opsUserId)
+        res.json({ ok: true })
+        return
+      case "costs":
+        res.json(await runCosts(id("siteId", "siteId"), id("runId", "The run")))
+        return
+      case "compare":
+        res.json(await compareData(id("siteId", "siteId")))
+        return
+      case "recon_add":
+        res.json(await addReconciliation(id("siteId", "siteId"), body, opsUserId))
+        return
+      case "recon_list":
+        res.json({ entries: await listReconciliations(id("siteId", "siteId")) })
         return
       case "capture_close":
         res.json(await closeCapture(id("siteId", "siteId"), id("runId", "The capture session")))

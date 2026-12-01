@@ -2,8 +2,10 @@ import { createHash } from "crypto"
 
 import { seoDb } from "../seo/db"
 import { buildCitations, classifyBrand, ENTITY_VERSION, findBrand } from "./evidence"
+import { recordVerdict } from "./records"
+import { unrelatedFor } from "./runner"
 import { readGeoSettings } from "./settings"
-import { GeoError, type Evidence, type PromptSnapshot } from "./types"
+import { GeoError, type Evidence, type PromptSnapshot, type UnrelatedEntity } from "./types"
 
 /**
  * Answers captured by hand from the consumer apps — what a customer actually sees, which can differ
@@ -17,6 +19,13 @@ import { GeoError, type Evidence, type PromptSnapshot } from "./types"
  *                    app searched, the sources it listed. It goes through the same analysis as an
  *                    API answer (evidence.ts: citations, keyword, brand verdict). Once stored it
  *                    cannot change; a mistake is voided (recorded) and the question captured again.
+ *   sources          complete (every source the app listed was copied), none (the app showed no
+ *                    sources: a real zero), or incomplete (not all could be copied: the answer is
+ *                    left out of the citation rate rather than counted as a zero)
+ *   market           whether the app answered for India. A Gemini shopping answer defaulted to US
+ *                    stores; such answers are shown, never treated as India-matched
+ *   no usable answer the app gave nothing that can be measured (an error, a sign-in wall, a blank):
+ *                    recorded as a coverage gap, never as zero visibility
  *   screenshot       a private S3 object uploaded by OPS, recorded here with its SHA-256 — OPS
  *                    refuses to show one whose bytes no longer match.
  */
@@ -46,7 +55,13 @@ export interface CaptureConfig {
   language: string
   citationsSupported: true
   note: string | null
+  /** Since Sprint 2. */
+  unrelatedEntities?: UnrelatedEntity[]
 }
+
+const SOURCES = ["complete", "none", "incomplete"] as const
+const MARKETS = ["in", "elsewhere", "unknown"] as const
+type Market = (typeof MARKETS)[number]
 
 export async function startCapture(siteId: string, input: { app?: unknown; keys?: unknown; note?: unknown }, by: string): Promise<{ runId: string; questions: number }> {
   const app = String(input.app ?? "")
@@ -78,6 +93,7 @@ export async function startCapture(siteId: string, input: { app?: unknown; keys?
     language: s.language,
     citationsSupported: true,
     note: String(input.note ?? "").trim().slice(0, 500) || null,
+    unrelatedEntities: s.unrelatedEntities,
   }
   const { rows: run } = await seoDb().query(
     `INSERT INTO geo.runs (site_id, trigger, status, config, prompts, planned, max_cost, cost, budget_month, created_by, started_at)
@@ -109,7 +125,19 @@ async function captureRun(siteId: string, runId: string) {
 export async function captureAnswer(
   siteId: string,
   runId: string,
-  input: { key?: unknown; answer?: unknown; model?: unknown; observedAt?: unknown; searched?: unknown; sourcesShown?: unknown; sources?: unknown; note?: unknown },
+  input: {
+    key?: unknown
+    answer?: unknown
+    model?: unknown
+    observedAt?: unknown
+    searched?: unknown
+    /** Before Sprint 2: false meant "the app showed no sources". */
+    sourcesShown?: unknown
+    sourcesStatus?: unknown
+    market?: unknown
+    sources?: unknown
+    note?: unknown
+  },
   by: string
 ): Promise<{ requestId: string; brandEntity: string | null; citations: number }> {
   const run = await captureRun(siteId, runId)
@@ -121,19 +149,24 @@ export async function captureAnswer(
   if (!answer.trim()) throw new GeoError("Paste the complete answer.")
   if (answer.length > MAX_ANSWER_CHARS) throw new GeoError(`The answer is longer than ${MAX_ANSWER_CHARS.toLocaleString("en-IN")} characters.`)
   const model = String(input.model ?? "").trim().slice(0, 64) || "not shown"
-  const observedAt = input.observedAt ? new Date(String(input.observedAt)) : new Date()
-  if (Number.isNaN(observedAt.getTime())) throw new GeoError("When was it seen? The date is not valid.")
-  if (observedAt.getTime() > Date.now() + 5 * 60_000) throw new GeoError("The time it was seen is in the future.")
-  if (observedAt.getTime() < Date.now() - 60 * 86_400_000) throw new GeoError("Captures must be from the last 60 days.")
+  const observedAt = seenAt(input.observedAt)
   const searched = input.searched === true ? true : input.searched === false ? false : null
-  const sourcesShown = input.sourcesShown !== false
-  const evidence = sourcesShown ? parseSources(input.sources) : []
+  const sourcesStatus = (SOURCES as readonly string[]).includes(String(input.sourcesStatus))
+    ? (String(input.sourcesStatus) as (typeof SOURCES)[number])
+    : input.sourcesShown === false
+      ? "none"
+      : "complete"
+  const market = marketOf(input.market)
+  if (sourcesStatus === "none" && String(input.sources ?? "").trim()) throw new GeoError("You said the app showed no sources, but sources were pasted.")
+  const evidence = sourcesStatus === "none" ? [] : parseSources(input.sources)
+  /* A complete list or a real "none" can be counted; an incomplete list cannot (it would be a false zero). */
+  const citationsSupported = sourcesStatus === "incomplete" ? null : true
   const note = String(input.note ?? "").trim().slice(0, 1000) || null
 
   /* The same analysis as an API answer. */
   const citations = buildCitations(answer, evidence, run.config.brandDomains)
   const keyword = findBrand(answer, run.config.brandAliases)
-  const verdict = classifyBrand(answer, run.config.brandAliases, run.config.brandDomains, citations)
+  const verdict = classifyBrand(answer, run.config.brandAliases, run.config.brandDomains, citations, await unrelatedFor(siteId, run.config))
   const sha = createHash("sha256").update(answer, "utf8").digest("hex")
 
   const client = await seoDb().connect()
@@ -149,8 +182,8 @@ export async function captureAnswer(
     const { rows } = await client.query(
       `INSERT INTO geo.requests (run_id, site_id, prompt_version_id, provider, mode, model, replicate, state, attempts, reserved_cost, actual_cost,
                                  answer, answer_sha256, observed_at, observer, capture_note, search_observed, citations_supported,
-                                 brand_mentioned, brand_match, brand_entity, brand_signals, extractor_version, started_at, finished_at)
-       VALUES ($1, $2, $3, $4, 'app', $5, $6, 'succeeded', 1, 0, 0, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, NOW(), NOW())
+                                 brand_mentioned, brand_match, brand_entity, brand_signals, extractor_version, sources_status, market, started_at, finished_at)
+       VALUES ($1, $2, $3, $4, 'app', $5, $6, 'succeeded', 1, 0, 0, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, NOW(), NOW())
        RETURNING id`,
       [
         runId,
@@ -165,15 +198,18 @@ export async function captureAnswer(
         by,
         note,
         searched,
-        sourcesShown,
+        citationsSupported,
         Boolean(keyword),
         keyword ? JSON.stringify(keyword) : null,
         verdict.entity,
         JSON.stringify(verdict.signals),
         ENTITY_VERSION,
+        sourcesStatus,
+        market,
       ]
     )
     const requestId = rows[0].id as string
+    await recordVerdict(client, requestId, siteId, verdict)
     for (const c of citations)
       await client.query(
         `INSERT INTO geo.citations (request_id, site_id, kind, raw_url, url, host, title, start_index, end_index, owned) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
@@ -188,6 +224,81 @@ export async function captureAnswer(
     client.release()
   }
 }
+
+function seenAt(raw: unknown): Date {
+  const observedAt = raw ? new Date(String(raw)) : new Date()
+  if (Number.isNaN(observedAt.getTime())) throw new GeoError("When was it seen? The date is not valid.")
+  if (observedAt.getTime() > Date.now() + 5 * 60_000) throw new GeoError("The time it was seen is in the future.")
+  if (observedAt.getTime() < Date.now() - 60 * 86_400_000) throw new GeoError("Captures must be from the last 60 days.")
+  return observedAt
+}
+
+const marketOf = (raw: unknown): Market => ((MARKETS as readonly string[]).includes(String(raw)) ? (String(raw) as Market) : "unknown")
+
+/**
+ * The app gave nothing measurable for this question (an error, a sign-in wall, a blank). Recorded
+ * with why, by whom and when, as a coverage gap, never as "not mentioned". Void it like any capture.
+ */
+export async function captureNoAnswer(
+  siteId: string,
+  runId: string,
+  input: { key?: unknown; reason?: unknown; observedAt?: unknown; model?: unknown },
+  by: string
+): Promise<{ requestId: string }> {
+  const run = await captureRun(siteId, runId)
+  if (run.status !== "running") throw new GeoError("This capture session is closed. Start a new one.")
+  const prompt = run.prompts.find((p) => p.key === String(input.key ?? "").toUpperCase())
+  if (!prompt) throw new GeoError("That question is not part of this capture session.")
+  const reason = String(input.reason ?? "").trim().slice(0, 500)
+  if (!reason) throw new GeoError("Say what the app did instead of answering.")
+  const observedAt = seenAt(input.observedAt)
+  const model = String(input.model ?? "").trim().slice(0, 64) || "not shown"
+  const client = await seoDb().connect()
+  try {
+    await client.query("BEGIN")
+    const { rows: existing } = await client.query(
+      `SELECT r.replicate, r.state FROM geo.requests r WHERE r.run_id = $1 AND r.site_id = $2 AND r.prompt_version_id = $3 ORDER BY r.replicate DESC FOR UPDATE`,
+      [runId, siteId, prompt.versionId]
+    )
+    if (existing.some((e) => e.state !== "cancelled")) throw new GeoError(`${prompt.key} is already recorded in this session. Void it first.`)
+    const replicate = (existing[0]?.replicate ?? 0) + 1
+    const { rows } = await client.query(
+      `INSERT INTO geo.requests (run_id, site_id, prompt_version_id, provider, mode, model, replicate, state, attempts, reserved_cost, actual_cost,
+                                 observed_at, observer, error_code, error, started_at, finished_at)
+       VALUES ($1, $2, $3, $4, 'app', $5, $6, 'skipped', 1, 0, 0, $7, $8, 'no_answer', $9, NOW(), NOW()) RETURNING id`,
+      [runId, siteId, prompt.versionId, run.config.provider, model, replicate, observedAt.toISOString(), by, `No usable answer: ${reason}`]
+    )
+    await client.query("COMMIT")
+    return { requestId: rows[0].id }
+  } catch (e) {
+    await client.query("ROLLBACK").catch(() => undefined)
+    throw e
+  } finally {
+    client.release()
+  }
+}
+
+/** Whether a captured answer was for India. The stored value never changes; a person's correction is added. */
+export async function correctMarket(siteId: string, requestId: string, value: unknown, reason: unknown, by: string): Promise<void> {
+  const v = String(value ?? "")
+  if (!(MARKETS as readonly string[]).includes(v)) throw new GeoError("Choose India, another market, or unknown.")
+  const why = String(reason ?? "").trim().slice(0, 500)
+  if (!why) throw new GeoError("Say what shows the market (for example, prices in US dollars).")
+  const { rows } = await seoDb().query(
+    `SELECT ${EFFECTIVE_MARKET_SQL} AS current FROM geo.requests r WHERE r.id = $1 AND r.site_id = $2 AND r.mode = 'app'`,
+    [requestId, siteId]
+  )
+  if (!rows[0]) throw new GeoError("That captured answer was not found.")
+  if (rows[0].current === v) throw new GeoError("That is already the market.")
+  await seoDb().query(
+    `INSERT INTO geo.corrections (request_id, site_id, field, from_value, to_value, reason, actor) VALUES ($1, $2, 'market', $3, $4, $5, $6)`,
+    [requestId, siteId, rows[0].current, v, why, by]
+  )
+}
+
+/** A captured answer's market: the latest correction, else as recorded, else unknown. API answers: the run's country. */
+export const EFFECTIVE_MARKET_SQL = `COALESCE((SELECT c.to_value FROM geo.corrections c WHERE c.request_id = r.id AND c.site_id = r.site_id AND c.field = 'market'
+  ORDER BY c.at DESC, c.id DESC LIMIT 1), r.market, 'unknown')`
 
 /** A mistaken capture is never edited: it is voided (kept, recorded with who and why) and the question can be captured again. */
 export async function voidCapture(siteId: string, requestId: string, reason: unknown, by: string): Promise<void> {

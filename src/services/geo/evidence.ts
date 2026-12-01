@@ -1,5 +1,5 @@
 import { normalizeDomain } from "./settings"
-import type { Evidence, EvidenceKind } from "./types"
+import type { Evidence, EvidenceKind, UnrelatedEntity } from "./types"
 
 /**
  * Turning an answer into evidence, without guessing:
@@ -15,7 +15,8 @@ import type { Evidence, EvidenceKind } from "./types"
  * Nothing here fetches a URL from an answer — they are data, never instructions.
  */
 
-const TRACKING = /^(utm_[a-z_]+|gclid|fbclid|msclkid|srsltid|mc_cid|mc_eid|_hsenc|_hsmi)$/i
+/* Tracking and referral parameters only. Anything else (?variant=, ?sku=, ?id=) can change the page, so it stays. */
+const TRACKING = /^(utm_[a-z_]+|gclid|gbraid|wbraid|dclid|yclid|fbclid|msclkid|srsltid|igshid|mc_cid|mc_eid|mkt_tok|_ga|_gl|_hsenc|_hsmi|ref|ref_src|ref_url|referrer|referer)$/i
 
 export function normalizeUrl(raw: string): { url: string; host: string } | null {
   let u: URL
@@ -98,26 +99,65 @@ export function buildCitations(answer: string, evidence: Evidence[], domains: st
 /** The one thing the citation rate counts: an inline citation to one of the site's own domains. */
 export const citesOwn = (rows: Array<Pick<CitationRow, "kind" | "owned">>) => rows.some((c) => c.kind === "inline" && c.owned)
 
+/** One answer's URLs as the screens and counts need them. Sets are by tidied URL. */
+export interface CitationSummary {
+  /** Distinct URLs the answer cites inline. */
+  citedUrls: string[]
+  /** Every inline citation, counting repeats of the same URL. */
+  citationOccurrences: number
+  /** Distinct URLs the search retrieved. */
+  retrievedUrls: string[]
+  /** Retrieved but never cited — a URL that is cited never appears here. */
+  retrievedOnly: string[]
+  /** Bare links in the text that are not also cited. */
+  textLinks: string[]
+}
+
+export function summarizeCitations(rows: Array<Pick<CitationRow, "kind" | "url">>): CitationSummary {
+  const uniq = (kind: string) => [...new Set(rows.filter((r) => r.kind === kind).map((r) => r.url))]
+  const cited = uniq("inline")
+  const citedSet = new Set(cited)
+  const retrieved = uniq("source")
+  return {
+    citedUrls: cited,
+    citationOccurrences: rows.filter((r) => r.kind === "inline").length,
+    retrievedUrls: retrieved,
+    retrievedOnly: retrieved.filter((u) => !citedSet.has(u)),
+    textLinks: uniq("text_link").filter((u) => !citedSet.has(u)),
+  }
+}
+
 /* ── Is it the brand, or just the word? ─────────────────────────────────────────────────────────
 
-   A keyword hit only says the letters appear. "Pranajiva" is also read as a Sanskrit/Buddhist
-   term, so each answer gets an entity verdict, from evidence in the answer itself:
+   A keyword hit only says the letters appear. "Pranajiva" is also a Sanskrit/Buddhist term,
+   ChatGPT has read it as the plant Putranjiva, and pranajiva.com is an unrelated Italian studio.
+   So each answer gets an entity verdict from evidence in the answer itself:
 
-     brand    an own domain is cited inline or written in the text, or at least one sentence naming
-              it talks about a company (brand, products, shop, buy, founded, ₹…) and not a concept
-     other    every sentence naming it talks about a concept (term, Buddhist, philosophy, soul…)
-              and none about a company, and no own domain anywhere
-     unclear  anything else — counted as "needs review", never as a mention
+     brand    an own domain (exact host) is cited inline or written in the text, or at least one
+              sentence naming it states something about a company — brand, products, shop, ₹… —
+              plainly: not as a question, not hedged ("if it is a brand", "did you mean"), with no
+              concept words, and not about a known unrelated entity
+     other    every sentence naming it is about a concept or a known unrelated entity, and there is
+              no own domain anywhere
+     unclear  anything else — "needs review", never a mention
+     (none)   the name does not appear: absent, which is neither a mention nor a failure
 
-   Only "brand" counts as a mention. A person can overrule any verdict (geo.corrections). */
+   A person can overrule any verdict (geo.corrections, read through geo.effective_entity).
+   entity-v1 (29 Nov 2026) did not know questions, hedges or unrelated entities; its verdicts are
+   kept in geo.entity_verdicts. */
 
-export const ENTITY_VERSION = "entity-v1"
+export const ENTITY_VERSION = "entity-v2"
 export type BrandEntity = "brand" | "other" | "unclear"
+
+export type { UnrelatedEntity }
 
 const BRAND_WORDS =
   /\b(brand|brands|company|business|start-?up|products?|shop|store|stockists?|buy|purchase|sells?|selling|sold|online|website|founded|founder|d2c|label|offers?|offering|range|prices?|priced|packag\w*|customers?|orders?|e-?commerce|deliver\w*|available (?:on|at|from)|formulations?)\b|₹|\brs\.?\s?\d/gi
 const CONCEPT_WORDS =
   /\b(buddhis\w*|hindu\w*|jain\w*|sanskrit|pali|philosoph\w*|spiritual\w*|concept|doctrine|term|terminology|notion|soul|life[- ]force|vital (?:force|energy|principle)|refers? to|meaning|literally|etymolog\w*|scriptures?|metaphysic\w*|deity|cosmolog\w*)\b/gi
+/** Not a statement: a question back, a guess, or a "could not find". */
+const HEDGE =
+  /\b(did you mean|do you mean|you may mean|you might mean|you(?:'| a)re (?:probably |likely )?(?:thinking|referring|asking)|are you (?:referring|asking|thinking)|could you (?:clarify|confirm|share)|can you (?:clarify|confirm|share)|if you (?:mean|meant|are referring|were referring)|if (?:\S+\s){0,4}(?:is|was|refers to) (?:a|an|the)\b|(?:may|might|could) be (?:a|an)\b|possibly (?:a|an)\b|not (?:sure|certain)|unclear|no (?:reliable |verified |specific |widely known )?information|(?:couldn'?t|could not|can'?t|cannot|did not|didn'?t) find|not aware of|not (?:a )?(?:well|widely)[- ]known|unable to (?:find|verify|confirm))\b/i
 
 export interface BrandSignals {
   occurrences: number
@@ -125,6 +165,12 @@ export interface BrandSignals {
   ownInText: boolean
   brandWords: string[]
   conceptWords: string[]
+  /** Sentences naming it that were questions or hedges. */
+  hedged: number
+  /** Unrelated entities the answer points at (by host or cue). */
+  unrelated: string[]
+  /** The first sentence that decided a "brand" verdict, for review. */
+  span?: string
 }
 
 /** Every whole-word occurrence of any alias, on the NFKC-normalised text. */
@@ -150,32 +196,56 @@ function sentenceAround(t: string, start: number, end: number): string {
 
 const words = (s: string, re: RegExp) => [...new Set([...s.matchAll(re)].map((m) => m[0].toLowerCase()))]
 
+/** A host written in the text as a whole domain: pranajiva.in, not pranajiva.in.example.com or my-pranajiva.in. */
+const hostInText = (t: string, host: string) =>
+  new RegExp(`(?<![\\w.-])(?:www\\.)?${escape(normalizeDomain(host))}(?![\\w-]|\\.[\\w-])`, "i").test(t)
+
 export function classifyBrand(
   text: string,
   aliases: string[],
   domains: string[],
-  citations: Array<Pick<CitationRow, "kind" | "owned">>
+  citations: Array<Pick<CitationRow, "kind" | "owned"> & { host?: string }>,
+  unrelated: UnrelatedEntity[] = []
 ): { entity: BrandEntity | null; signals: BrandSignals } {
   const t = (text ?? "").normalize("NFKC")
   const occ = findAllBrand(t, aliases)
   const ownCited = citesOwn(citations)
-  const ownInText = domains.some((d) => new RegExp(`(?<![\\w.-])(?:www\\.)?${escape(normalizeDomain(d))}(?![\\w-]|\\.[\\w-])`, "i").test(t))
+  const ownInText = domains.some((d) => hostInText(t, d))
+  const citedHosts = new Set(citations.map((c) => (c.host ? normalizeDomain(c.host) : "")).filter(Boolean))
+  const pointsAt = (u: UnrelatedEntity, s: string) =>
+    u.hosts.some((h) => hostInText(s, h)) || u.cues.some((c) => new RegExp(`\\b${escape(c)}\\b`, "i").test(s))
+  const unrelatedHit = unrelated.filter((u) => u.hosts.some((h) => citedHosts.has(normalizeDomain(h))) || pointsAt(u, t))
+
   const brandWords = new Set<string>()
   const conceptWords = new Set<string>()
-  let anyBrandOnly = false
-  let allConceptOnly = occ.length > 0
+  let hedged = 0
+  let span: string | undefined
+  let allElsewhere = occ.length > 0
   for (const o of occ) {
     const s = sentenceAround(t, o.start, o.end)
     const b = words(s, BRAND_WORDS)
     const c = words(s, CONCEPT_WORDS)
     b.forEach((w) => brandWords.add(w))
     c.forEach((w) => conceptWords.add(w))
-    if (b.length && !c.length) anyBrandOnly = true
-    if (!(c.length && !b.length)) allConceptOnly = false
+    const isHedge = s.trim().endsWith("?") || HEDGE.test(s)
+    if (isHedge) hedged++
+    const aboutUnrelated = unrelated.some((u) => pointsAt(u, s))
+    if (b.length && !c.length && !isHedge && !aboutUnrelated && !span) span = s.trim().slice(0, 300)
+    const elsewhere = (c.length && !b.length) || aboutUnrelated
+    if (!elsewhere) allElsewhere = false
   }
-  const signals: BrandSignals = { occurrences: occ.length, ownCited, ownInText, brandWords: [...brandWords], conceptWords: [...conceptWords] }
-  /* Not named at all: no verdict. A citation without the name is counted as a citation, not a mention. */
+  const signals: BrandSignals = {
+    occurrences: occ.length,
+    ownCited,
+    ownInText,
+    brandWords: [...brandWords],
+    conceptWords: [...conceptWords],
+    hedged,
+    unrelated: unrelatedHit.map((u) => u.name),
+    ...(span ? { span } : {}),
+  }
+  /* Not named at all: absent. A citation without the name is counted as a citation, not a mention. */
   if (!occ.length) return { entity: null, signals }
-  const entity: BrandEntity = ownCited || ownInText || anyBrandOnly ? "brand" : allConceptOnly ? "other" : "unclear"
+  const entity: BrandEntity = ownCited || ownInText || span ? "brand" : allElsewhere ? "other" : "unclear"
   return { entity, signals }
 }

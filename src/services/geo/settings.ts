@@ -1,5 +1,5 @@
 import { fakeAllowed } from "./providers/fake"
-import { GeoError, type Price, type ProviderId, type Usage } from "./types"
+import { GeoError, type Price, type ProviderId, type UnrelatedEntity, type Usage } from "./types"
 
 /**
  * A site's GEO settings live in its existing SEO settings (seo.sites.settings.geo) — the same
@@ -29,6 +29,8 @@ export interface GeoSettings {
   prices: Record<string, Price>
   /** required: the engine must search the web before answering (the benchmark default); auto: it decides. */
   searchMode: SearchMode
+  /** Names that are not the brand, for the brand verdict. */
+  unrelatedEntities: UnrelatedEntity[]
 }
 
 export type SearchMode = "required" | "auto"
@@ -60,6 +62,7 @@ const DEFAULTS: GeoSettings = {
   brandAliases: [],
   prices: {},
   searchMode: "required",
+  unrelatedEntities: [],
 }
 
 const num = (v: unknown, d: number) => (typeof v === "number" && Number.isFinite(v) ? v : d)
@@ -87,6 +90,7 @@ export function readGeoSettings(raw: unknown): GeoSettings {
         output: num(p.output, NaN),
         perSearchCall: num(p.perSearchCall, NaN),
         searchBlockTokens: num(p.searchBlockTokens, 0),
+        ...(p.searchTokensInUsage === true ? { searchTokensInUsage: true } : {}),
         checkedOn: String(p.checkedOn ?? ""),
         source: String(p.source ?? ""),
       }
@@ -109,7 +113,21 @@ export function readGeoSettings(raw: unknown): GeoSettings {
     brandAliases: strs(r.brandAliases),
     prices,
     searchMode: r.searchMode === "auto" ? "auto" : "required",
+    unrelatedEntities: readUnrelated(r.unrelatedEntities),
   }
+}
+
+/** A site's unrelated entities, tolerating anything malformed. */
+export function readUnrelated(raw: unknown): UnrelatedEntity[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter((u) => u && typeof u === "object" && typeof (u as any).name === "string")
+    .slice(0, 20)
+    .map((u: any) => ({
+      name: String(u.name).slice(0, 80),
+      hosts: (Array.isArray(u.hosts) ? u.hosts : []).map((h: unknown) => normalizeDomain(String(h))).filter(Boolean),
+      cues: (Array.isArray(u.cues) ? u.cues : []).map((c: unknown) => String(c).trim().toLowerCase()).filter(Boolean),
+    }))
 }
 
 const priceOk = (p: Price | undefined): p is Price =>
@@ -153,8 +171,32 @@ export function maxCostPerRequest(
   return round6((input * p.input) / 1e6 + (s.maxOutputTokens * p.output) / 1e6 + (s.maxSearchCalls * p.perSearchCall) / 1000)
 }
 
-/** What a request actually cost, from the usage the provider reported. */
-export function meteredCost(u: Usage, p: Price): number {
-  const input = u.inputTokens + u.searchCalls * p.searchBlockTokens
+/**
+ * What a request cost, from the usage the provider reported.
+ *
+ *   cost-v1  reported input tokens + a fixed search block per search call. What OPS recorded from
+ *            the start, and still what the budget counts (it can only overstate).
+ *   cost-v2  reported input tokens as they are: OpenAI's usage for PJ-02 was 8,533 input tokens for
+ *            one search, i.e. the 8,000-token block is already inside it. Provisional until the
+ *            provider's bill confirms it (geo.reconciliations); then the price is marked
+ *            searchTokensInUsage and new requests are recorded this way.
+ *
+ * Money is rounded to whole microdollars, half up.
+ */
+export const COST_ALGORITHMS = { v1: "cost-v1", v2: "cost-v2" } as const
+
+export function meteredCost(u: Usage, p: Price, algorithm: "cost-v1" | "cost-v2" = p.searchTokensInUsage ? "cost-v2" : "cost-v1"): number {
+  const block = algorithm === "cost-v2" ? 0 : u.searchCalls * p.searchBlockTokens
+  const input = u.inputTokens + block
   return round6((input * p.input) / 1e6 + (u.outputTokens * p.output) / 1e6 + (u.searchCalls * p.perSearchCall) / 1000)
+}
+
+export const toMicros = (usd: number) => Math.round(usd * 1e6)
+
+/** A price older than this is not trusted for a real run: prices change. */
+export const PRICE_MAX_AGE_DAYS = 120
+
+export function priceStale(p: Pick<Price, "checkedOn">, now = new Date()): boolean {
+  const checked = Date.parse(`${p.checkedOn}T00:00:00Z`)
+  return !Number.isFinite(checked) || now.getTime() - checked > PRICE_MAX_AGE_DAYS * 86_400_000
 }

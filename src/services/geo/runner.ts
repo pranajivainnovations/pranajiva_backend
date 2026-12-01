@@ -5,7 +5,8 @@ import { buildCitations, classifyBrand, ENTITY_VERSION, findBrand } from "./evid
 import { HELD_SQL, monthHeld } from "./plan"
 import { resolveKey } from "./keys"
 import { getProvider } from "./providers"
-import { meteredCost } from "./settings"
+import { recordCosts, recordVerdict } from "./records"
+import { meteredCost, readUnrelated } from "./settings"
 import { GeoError, type ProviderResult, type RunConfig } from "./types"
 
 /**
@@ -73,12 +74,19 @@ export async function finalizeRun(runId: string): Promise<void> {
   await seoDb().query(`UPDATE geo.runs SET status = $2, cost = $3, finished_at = COALESCE(finished_at, NOW()) WHERE id = $1`, [runId, status, r.held])
 }
 
+/** Frozen on the run since Sprint 2; earlier runs use the site's current list. */
+export async function unrelatedFor(siteId: string, config: { unrelatedEntities?: unknown }) {
+  if (Array.isArray(config.unrelatedEntities)) return readUnrelated(config.unrelatedEntities)
+  const { rows } = await seoDb().query(`SELECT settings->'geo'->'unrelatedEntities' AS u FROM seo.sites WHERE id = $1`, [siteId])
+  return readUnrelated(rows[0]?.u)
+}
+
 async function saveAnswer(req: { id: string; site_id: string; attempts: number; reserved_cost: string }, res: Extract<ProviderResult, { ok: true }>, config: RunConfig) {
   const cost = res.usage ? meteredCost(res.usage, config.price) : Number(req.reserved_cost)
   const usage = { ...(res.usage ?? {}), basis: res.usage ? "metered" : "reserved" }
   const brand = res.answer ? findBrand(res.answer, config.brandAliases) : null
   const citations = buildCitations(res.answer, res.evidence, config.brandDomains)
-  const verdict = classifyBrand(res.answer, config.brandAliases, config.brandDomains, citations)
+  const verdict = classifyBrand(res.answer, config.brandAliases, config.brandDomains, citations, await unrelatedFor(req.site_id, config))
   const client = await seoDb().connect()
   try {
     await client.query("BEGIN")
@@ -113,6 +121,8 @@ async function saveAnswer(req: { id: string; site_id: string; attempts: number; 
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
         [req.id, req.site_id, c.kind, c.rawUrl, c.url, c.host.slice(0, 255), c.title, c.start, c.end, c.owned]
       )
+    if (res.answer) await recordVerdict(client, req.id, req.site_id, verdict)
+    if (res.usage) await recordCosts(client, req.id, req.site_id, res.usage, config.price)
     await client.query("COMMIT")
   } catch (e) {
     await client.query("ROLLBACK").catch(() => undefined)

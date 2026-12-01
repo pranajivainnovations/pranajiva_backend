@@ -19,6 +19,7 @@ import { GEO_SCHEMA_SQL, GEO_SEED_SQL } from "../../migrations/1730000000000-Geo
 import { GEO_KEYS_SQL } from "../../migrations/1730100000000-GeoProviderKeys"
 import { GEO_ENTITY_SQL } from "../../migrations/1730200000000-GeoEntitySearch"
 import { GEO_CAPTURE_SQL } from "../../migrations/1730300000000-GeoAppCapture"
+import { GEO_MEASURE_SQL } from "../../migrations/1730400000000-GeoMeasurement"
 import { SEO_MONITOR_SQL } from "../../migrations/1729700000000-SeoMonitor"
 import { seoDb } from "../seo/db"
 import { resetFake } from "./providers/fake"
@@ -26,10 +27,13 @@ import { setProviderForTests } from "./providers"
 
 export const db = () => seoDb()
 
+/** Checked "today", so the fixture price never goes stale (prices older than 120 days block a run). */
+export const TODAY = new Date().toISOString().slice(0, 10)
+
 /** The fake provider's price (mirrors gpt-4.1-mini); production settings never carry it. */
 const FAKE_PRICE = {
-  "openai:gpt-4.1-mini": { input: 0.4, output: 1.6, perSearchCall: 10, searchBlockTokens: 8000, checkedOn: "2026-11-29", source: "developers.openai.com/api/docs/pricing" },
-  "fake:fixture-v1": { input: 0.4, output: 1.6, perSearchCall: 10, searchBlockTokens: 8000, checkedOn: "2026-11-29", source: "Fake provider (local tests only)" },
+  "openai:gpt-4.1-mini": { input: 0.4, output: 1.6, perSearchCall: 10, searchBlockTokens: 8000, checkedOn: TODAY, source: "developers.openai.com/api/docs/pricing" },
+  "fake:fixture-v1": { input: 0.4, output: 1.6, perSearchCall: 10, searchBlockTokens: 8000, checkedOn: TODAY, source: "Fake provider (local tests only)" },
 }
 
 /** Fresh schemas: the real SEO migration (sites), then the GEO migration and its seed. */
@@ -41,13 +45,18 @@ export async function rebuild(): Promise<void> {
   await db().query(GEO_KEYS_SQL)
   await db().query(GEO_ENTITY_SQL)
   await db().query(GEO_CAPTURE_SQL)
+  await db().query(GEO_MEASURE_SQL)
 }
 
 /** Between tests: empty the measurements, keep the seeded questions as they were. */
 export async function reset(geo: Record<string, unknown> = {}): Promise<void> {
-  await db().query(`TRUNCATE geo.attachments, geo.corrections, geo.citations, geo.requests, geo.runs, geo.prompt_versions, geo.prompts, geo.competitors, geo.provider_keys, geo.provider_key_events`)
+  await db().query(
+    `TRUNCATE geo.reconciliations, geo.cost_revisions, geo.entity_verdicts, geo.attachments, geo.corrections, geo.citations, geo.requests, geo.runs,
+              geo.prompt_versions, geo.prompts, geo.competitors, geo.provider_keys, geo.provider_key_events`
+  )
   await db().query(`UPDATE seo.sites SET settings = settings - 'geo'`)
   await db().query(GEO_SEED_SQL)
+  await db().query(GEO_MEASURE_SQL)
   await setGeo(geo)
   resetFake()
   setProviderForTests("openai", null)

@@ -1,4 +1,4 @@
-import { close, db, rebuild, reset, setGeo, siteId, token } from "../__testkit__"
+import { close, db, rebuild, reset, setGeo, siteId, token, TODAY } from "../__testkit__"
 import { GEO_SEED_SQL } from "../../../migrations/1730000000000-GeoEngine"
 import { createRun, planRun } from "../plan"
 import { fakeCalls } from "../providers/fake"
@@ -122,7 +122,7 @@ describe("planning", () => {
     expect(rows[0].config).toMatchObject({
       provider: "fake",
       model: "fixture-v1",
-      price: { key: "fake:fixture-v1", input: 0.4, output: 1.6, perSearchCall: 10, searchBlockTokens: 8000, checkedOn: "2026-11-29" },
+      price: { key: "fake:fixture-v1", input: 0.4, output: 1.6, perSearchCall: 10, searchBlockTokens: 8000, checkedOn: TODAY },
       maxOutputTokens: 1500,
       maxSearchCalls: 3,
       maxAttempts: 3,
