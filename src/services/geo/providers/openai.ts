@@ -1,4 +1,4 @@
-import type { Evidence, Provider, ProviderResult } from "../types"
+import type { Evidence, Provider, ProviderCapabilities, ProviderResult } from "../types"
 
 /**
  * OpenAI Responses API with the built-in web_search tool (developers.openai.com/api/docs/guides/
@@ -15,6 +15,16 @@ import type { Evidence, Provider, ProviderResult } from "../types"
  * No idempotency header is documented for this endpoint, so a request that times out after being
  * sent is reported "uncertain" and is not repeated automatically.
  */
+
+export const OPENAI_CAPABILITIES: ProviderCapabilities = {
+  searchForcing: true,
+  searchCeilingEnforced: true,
+  searchCountReported: true,
+  location: "approximate country (user_location)",
+  citationIdentity: "url",
+  docs: "developers.openai.com/api/docs/guides/tools-web-search",
+  checkedOn: "2026-11-29",
+}
 
 const URL_RESPONSES = "https://api.openai.com/v1/responses"
 const NO_KEY = "No OpenAI key for GEO: enter it in GEO → Settings, or set GEO_OPENAI_API_KEY on the server."
@@ -88,6 +98,7 @@ export const openAiProvider: Provider = {
   id: "openai",
   mode: "api",
   citations: true,
+  capabilities: OPENAI_CAPABILITIES,
   needsKey: true,
   unavailable(apiKey) {
     return apiKey ? null : NO_KEY

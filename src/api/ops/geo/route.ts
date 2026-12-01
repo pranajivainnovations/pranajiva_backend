@@ -19,7 +19,7 @@ import { isMissingSchema } from "../../../services/seo/db"
  *   prompt_add      { siteId, key, category, text, branded }         a new question (version 1)
  *   prompt_version  { siteId, promptId, text, branded?, repeats? }   new wording → version n+1
  *   prompt_toggle   { siteId, promptId, active }
- *   preview         { siteId, keys?, repeats?, retryOf?, requestIds? }   requests, maximum cost, budget, blockers
+ *   preview         { siteId, keys?, repeats?, retryOf?, requestIds?, provider?, model? }   requests, maximum cost, budget, blockers, warnings
  *   run             { …preview, clientToken, confirmedMaxCost }      reserve and queue; starts sending at once
  *   cancel          { siteId, runId }                                stop what has not been sent
  *   metrics         { siteId, runId }                                the run's numbers, from its answers
@@ -73,6 +73,8 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
       repeats: body.repeats == null || body.repeats === "" ? null : Number(body.repeats),
       retryOf: body.retryOf ? id("retryOf", "The run to retry") : null,
       requestIds,
+      provider: body.provider ? String(body.provider) : null,
+      model: body.model ? String(body.model) : null,
     }
   }
 

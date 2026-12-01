@@ -31,6 +31,11 @@ export interface GeoSettings {
   searchMode: SearchMode
   /** Names that are not the brand, for the brand verdict. */
   unrelatedEntities: UnrelatedEntity[]
+  /**
+   * Engines approved for real runs. A new engine is off until the owner approves it here, after its
+   * key, price and fixtures are in place — having a key is not approval.
+   */
+  approvedProviders: ProviderId[]
 }
 
 export type SearchMode = "required" | "auto"
@@ -43,7 +48,7 @@ export const INSTRUCTION = {
 
 export const MAX_ATTEMPTS = 3
 
-const PROVIDERS: ProviderId[] = ["openai", "fake"]
+const PROVIDERS: ProviderId[] = ["openai", "gemini", "fake"]
 
 const DEFAULTS: GeoSettings = {
   enabled: false,
@@ -63,6 +68,7 @@ const DEFAULTS: GeoSettings = {
   prices: {},
   searchMode: "required",
   unrelatedEntities: [],
+  approvedProviders: ["openai"],
 }
 
 const num = (v: unknown, d: number) => (typeof v === "number" && Number.isFinite(v) ? v : d)
@@ -91,6 +97,7 @@ export function readGeoSettings(raw: unknown): GeoSettings {
         perSearchCall: num(p.perSearchCall, NaN),
         searchBlockTokens: num(p.searchBlockTokens, 0),
         ...(p.searchTokensInUsage === true ? { searchTokensInUsage: true } : {}),
+        ...(Number.isInteger(p.assumedMaxSearchQueries) && p.assumedMaxSearchQueries > 0 ? { assumedMaxSearchQueries: p.assumedMaxSearchQueries } : {}),
         checkedOn: String(p.checkedOn ?? ""),
         source: String(p.source ?? ""),
       }
@@ -114,6 +121,9 @@ export function readGeoSettings(raw: unknown): GeoSettings {
     prices,
     searchMode: r.searchMode === "auto" ? "auto" : "required",
     unrelatedEntities: readUnrelated(r.unrelatedEntities),
+    approvedProviders: Array.isArray(r.approvedProviders)
+      ? [...new Set((r.approvedProviders as unknown[]).map(String).filter((p): p is ProviderId => PROVIDERS.includes(p as ProviderId)))]
+      : DEFAULTS.approvedProviders,
   }
 }
 
@@ -162,13 +172,27 @@ export function priceFor(s: GeoSettings): Price | null {
 
 const round6 = (n: number) => Math.round(n * 1e6) / 1e6
 
+/** Searches one answer is budgeted for: the engine's enforced cap, or the price's assumed maximum where none can be enforced. */
+export const searchesBudgeted = (s: Pick<GeoSettings, "maxSearchCalls">, p: Price) => Math.max(s.maxSearchCalls, p.assumedMaxSearchQueries ?? 0)
+
 /** The most one request can cost under these limits — what is reserved before it is sent. */
 export function maxCostPerRequest(
   s: Pick<GeoSettings, "maxInputTokens" | "maxOutputTokens" | "maxSearchCalls">,
   p: Price
 ): number {
-  const input = s.maxInputTokens + s.maxSearchCalls * p.searchBlockTokens
-  return round6((input * p.input) / 1e6 + (s.maxOutputTokens * p.output) / 1e6 + (s.maxSearchCalls * p.perSearchCall) / 1000)
+  const searches = searchesBudgeted(s, p)
+  const input = s.maxInputTokens + searches * p.searchBlockTokens
+  return round6((input * p.input) / 1e6 + (s.maxOutputTokens * p.output) / 1e6 + (searches * p.perSearchCall) / 1000)
+}
+
+/**
+ * The usage an answer is charged at. Where the engine does not report how many searches it ran
+ * (Gemini), the answer is charged at least the assumed maximum — the conservative side — until a
+ * bill shows otherwise.
+ */
+export function chargedUsage(u: Usage, p: Price): Usage {
+  if (u.searchCallsReported !== false) return u
+  return { ...u, searchCalls: Math.max(u.searchCalls, p.assumedMaxSearchQueries ?? u.searchCalls) }
 }
 
 /**

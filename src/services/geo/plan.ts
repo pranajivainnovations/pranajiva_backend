@@ -1,8 +1,9 @@
 import { seoDb } from "../seo/db"
 import { resolveKey } from "./keys"
 import { getProvider } from "./providers"
+import { fakeAllowed } from "./providers/fake"
 import { INSTRUCTION, MAX_ATTEMPTS, maxCostPerRequest, PRICE_MAX_AGE_DAYS, priceFor, priceKey, priceStale, readGeoSettings, type GeoSettings } from "./settings"
-import { GeoError, HELD_STATES, type PromptSnapshot, type RunConfig } from "./types"
+import { GeoError, HELD_STATES, type PromptSnapshot, type ProviderId, type RunConfig } from "./types"
 
 /**
  * Planning and starting a run, with the money rules:
@@ -38,11 +39,16 @@ export interface PlanInput {
   retryOf?: string | null
   /** …all of them, or only these. */
   requestIds?: string[] | null
+  /** Ask a different engine than the site's default (fresh runs only); its own price applies. */
+  provider?: string | null
+  model?: string | null
 }
 
 export interface Plan {
   ok: boolean
   blockers: string[]
+  /** Not blocking, but the operator must see them before confirming (e.g. a cost ceiling the engine cannot enforce). */
+  warnings: string[]
   trigger: "manual" | "retry"
   provider: string
   model: string
@@ -148,6 +154,13 @@ export async function planRun(input: PlanInput, db: Q = seoDb()): Promise<Plan> 
     retryMode = r.original.searchMode ?? "auto"
     if (!prompts.length) blockers.push("Nothing in that run needs retrying.")
   } else {
+    if (input.provider) {
+      const p = String(input.provider)
+      const m = String(input.model ?? "").trim()
+      if (!getProvider(p as ProviderId)) throw new GeoError(`Unknown engine “${p}”.`)
+      if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{1,63}$/.test(m)) throw new GeoError("Give the exact model name for that engine.")
+      base = { ...s, provider: p as ProviderId, model: m }
+    }
     const keys = input.keys?.length ? input.keys.map((k) => String(k).trim().toUpperCase()) : null
     const r = await freshPrompts(db, input.siteId, keys, input.repeats ?? null, s.repeats)
     prompts = r.prompts
@@ -158,8 +171,11 @@ export async function planRun(input: PlanInput, db: Q = seoDb()): Promise<Plan> 
   const settingsForRun = { ...s, provider: base.provider, model: base.model }
   const price = priceFor(settingsForRun)
   const provider = getProvider(base.provider)
+  const warnings: string[] = []
   if (!s.enabled) blockers.push("GEO is switched off for this site (GEO → Settings).")
   if (!provider) blockers.push(`Unknown provider “${base.provider}”.`)
+  else if (!(s.approvedProviders.includes(provider.id) || (provider.id === "fake" && fakeAllowed())))
+    blockers.push(`${provider.id} is not approved for runs on this site yet (GEO → Settings → Engines approved for runs).`)
   else {
     const key = provider.needsKey ? await resolveKey(provider.id) : null
     const why = provider.unavailable(key?.key ?? null)
@@ -168,6 +184,19 @@ export async function planRun(input: PlanInput, db: Q = seoDb()): Promise<Plan> 
   if (!price) blockers.push(`No price is recorded for ${priceKey(settingsForRun)}. Add it in GEO → Settings, with the date you checked it.`)
   else if (priceStale(price)) blockers.push(`The price for ${priceKey(settingsForRun)} was checked on ${price.checkedOn}, more than ${PRICE_MAX_AGE_DAYS} days ago. Check the provider's price page and update it first.`)
   if (!(s.monthlyCapUsd > 0) || !(s.runCapUsd > 0)) blockers.push("Set a monthly cap and a per-run cap first.")
+  const caps = provider?.capabilities
+  if (caps && price && !caps.searchCeilingEnforced) {
+    if (!price.assumedMaxSearchQueries)
+      blockers.push(
+        `${provider!.id} does not let OPS cap searches per answer or report how many it billed. Set an assumed maximum searches per answer on the ${priceKey(settingsForRun)} price first.`
+      )
+    else
+      warnings.push(
+        `${provider!.id} cannot be capped: each answer is reserved and charged at ${price.assumedMaxSearchQueries} searches. If it runs more, the bill can be higher than the reservation — reconcile it afterwards.`
+      )
+  }
+  const searchNotForceable = Boolean(caps && !caps.searchForcing && (retryMode ?? s.searchMode) === "required")
+  if (searchNotForceable) warnings.push(`${provider!.id} cannot be made to search. Search will only be observed, and this run will not be compared with required-search runs.`)
 
   const requests = prompts.reduce((n, p) => n + p.repeats, 0)
   if (requests > 500) blockers.push("More than 500 requests in one run — split it.")
@@ -201,13 +230,16 @@ export async function planRun(input: PlanInput, db: Q = seoDb()): Promise<Plan> 
           unrelatedEntities: s.unrelatedEntities,
           instruction: INSTRUCTION,
           citationsSupported: provider.citations,
-          searchMode: retryMode ?? s.searchMode,
+          searchMode: searchNotForceable ? "auto" : retryMode ?? s.searchMode,
+          capabilities: provider.capabilities,
+          ...(searchNotForceable ? { searchNotForceable: true } : {}),
         }
       : null
 
   return {
     ok: blockers.length === 0,
     blockers,
+    warnings,
     trigger: retry ? "retry" : "manual",
     provider: base.provider,
     model: base.model,

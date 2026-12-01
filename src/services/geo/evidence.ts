@@ -35,6 +35,9 @@ export function normalizeUrl(raw: string): { url: string; host: string } | null 
   return { url: `https://${host}${path}${query}`, host }
 }
 
+/** Gemini's grounding links point here and redirect to the source; OPS never follows them. */
+export const GROUNDING_REDIRECT_HOST = "vertexaisearch.cloud.google.com"
+
 export function isOwnedHost(host: string, domains: string[]): boolean {
   const h = normalizeDomain(host)
   return domains.some((d) => normalizeDomain(d) === h)
@@ -78,16 +81,18 @@ export interface CitationRow {
 export function buildCitations(answer: string, evidence: Evidence[], domains: string[]): CitationRow[] {
   const out: CitationRow[] = []
   const seen = new Set<string>()
-  const add = (kind: EvidenceKind, raw: string, title: string | null, start: number | null, end: number | null, dedupe: boolean) => {
+  const add = (kind: EvidenceKind, raw: string, title: string | null, start: number | null, end: number | null, dedupe: boolean, sourceDomain?: string | null) => {
     const n = normalizeUrl(raw)
     if (!n) return
+    /* A redirect link (Gemini) is identified by the domain the engine names; the redirect is kept as raw. */
+    const host = n.host === GROUNDING_REDIRECT_HOST ? (sourceDomain ? normalizeDomain(sourceDomain) : n.host) : n.host
     const k = `${kind}|${n.url}`
     if (dedupe && seen.has(k)) return
     seen.add(k)
-    out.push({ kind, rawUrl: raw, url: n.url, host: n.host, title, start, end, owned: isOwnedHost(n.host, domains) })
+    out.push({ kind, rawUrl: raw, url: n.url, host, title, start, end, owned: host !== GROUNDING_REDIRECT_HOST && isOwnedHost(host, domains) })
   }
-  for (const e of evidence) if (e.kind === "inline") add("inline", e.url, e.title ?? null, e.start ?? null, e.end ?? null, false)
-  for (const e of evidence) if (e.kind === "source") add("source", e.url, e.title ?? null, null, null, true)
+  for (const e of evidence) if (e.kind === "inline") add("inline", e.url, e.title ?? null, e.start ?? null, e.end ?? null, false, e.sourceDomain)
+  for (const e of evidence) if (e.kind === "source") add("source", e.url, e.title ?? null, null, null, true, e.sourceDomain)
   const cited = new Set(out.filter((c) => c.kind === "inline").map((c) => c.url))
   for (const link of textLinks(answer)) {
     const n = normalizeUrl(link)

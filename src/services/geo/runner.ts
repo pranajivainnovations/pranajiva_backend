@@ -6,7 +6,7 @@ import { HELD_SQL, monthHeld } from "./plan"
 import { resolveKey } from "./keys"
 import { getProvider } from "./providers"
 import { recordCosts, recordVerdict } from "./records"
-import { meteredCost, readUnrelated } from "./settings"
+import { chargedUsage, meteredCost, readUnrelated } from "./settings"
 import { GeoError, type ProviderResult, type RunConfig } from "./types"
 
 /**
@@ -82,8 +82,13 @@ export async function unrelatedFor(siteId: string, config: { unrelatedEntities?:
 }
 
 async function saveAnswer(req: { id: string; site_id: string; attempts: number; reserved_cost: string }, res: Extract<ProviderResult, { ok: true }>, config: RunConfig) {
-  const cost = res.usage ? meteredCost(res.usage, config.price) : Number(req.reserved_cost)
-  const usage = { ...(res.usage ?? {}), basis: res.usage ? "metered" : "reserved" }
+  const charged = res.usage ? chargedUsage(res.usage, config.price) : null
+  const cost = charged ? meteredCost(charged, config.price) : Number(req.reserved_cost)
+  const usage = {
+    ...(res.usage ?? {}),
+    ...(charged && charged.searchCalls !== res.usage!.searchCalls ? { searchCallsCharged: charged.searchCalls } : {}),
+    basis: res.usage ? "metered" : "reserved",
+  }
   const brand = res.answer ? findBrand(res.answer, config.brandAliases) : null
   const citations = buildCitations(res.answer, res.evidence, config.brandDomains)
   const verdict = classifyBrand(res.answer, config.brandAliases, config.brandDomains, citations, await unrelatedFor(req.site_id, config))
@@ -122,7 +127,7 @@ async function saveAnswer(req: { id: string; site_id: string; attempts: number; 
         [req.id, req.site_id, c.kind, c.rawUrl, c.url, c.host.slice(0, 255), c.title, c.start, c.end, c.owned]
       )
     if (res.answer) await recordVerdict(client, req.id, req.site_id, verdict)
-    if (res.usage) await recordCosts(client, req.id, req.site_id, res.usage, config.price)
+    if (charged) await recordCosts(client, req.id, req.site_id, charged, config.price)
     await client.query("COMMIT")
   } catch (e) {
     await client.query("ROLLBACK").catch(() => undefined)

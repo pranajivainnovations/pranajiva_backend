@@ -6,7 +6,7 @@
 
 export class GeoError extends Error {}
 
-export type ProviderId = "openai" | "fake"
+export type ProviderId = "openai" | "gemini" | "fake"
 export type Mode = "api"
 
 export type RunStatus = "queued" | "running" | "completed" | "partial" | "failed" | "cancelled" | "budget_blocked"
@@ -35,6 +35,12 @@ export interface Evidence {
   kind: EvidenceKind
   start?: number | null
   end?: number | null
+  /**
+   * The source's domain as the engine states it, for engines whose URLs are redirect links
+   * (Gemini's vertexaisearch.cloud.google.com/grounding-api-redirect/…). Used for the host;
+   * the redirect itself is kept as the raw URL and never followed.
+   */
+  sourceDomain?: string | null
 }
 
 /** A name that is not the brand (pranajiva.com, an Italian studio): its hosts, and words that mark a sentence as being about it. */
@@ -56,6 +62,12 @@ export interface Price {
    * added again. Unset (false) keeps the conservative original algorithm until a bill confirms it.
    */
   searchTokensInUsage?: boolean
+  /**
+   * For engines that do not let OPS cap searches per answer, nor report how many were billed
+   * (Gemini): the most searches one answer is assumed to run. The reservation uses it, and each
+   * answer is charged at least this many until a bill shows otherwise. Required for such engines.
+   */
+  assumedMaxSearchQueries?: number
   /** YYYY-MM-DD the price page was read. */
   checkedOn: string
   source: string
@@ -65,6 +77,8 @@ export interface Usage {
   inputTokens: number
   outputTokens: number
   searchCalls: number
+  /** false: searchCalls is only what the response showed, not what was billed (Gemini). */
+  searchCallsReported?: boolean
 }
 
 export interface ProviderInput {
@@ -113,11 +127,32 @@ export type ProviderResult =
       stopProvider?: boolean
     }
 
+/**
+ * What an engine's API actually supports, from its documentation on the date checked. The planner
+ * and the screens read this instead of assuming every engine works like the first one.
+ */
+export interface ProviderCapabilities {
+  /** Search can be forced (OpenAI tool_choice "required"); otherwise only observed. */
+  searchForcing: boolean
+  /** The engine caps searches per answer at what OPS asks (OpenAI max_tool_calls). */
+  searchCeilingEnforced: boolean
+  /** The response says how many searches ran (and were billed). */
+  searchCountReported: boolean
+  /** How a market is expressed, in words, for the run page and Compare. */
+  location: string
+  /** inline URLs as given, or redirect links identified only by the source domain. */
+  citationIdentity: "url" | "domain"
+  /** Where the facts come from, and when they were read. */
+  docs: string
+  checkedOn: string
+}
+
 export interface Provider {
   id: ProviderId
   mode: Mode
   /** Whether the provider marks which sources an answer cites (the citation-rate denominator). */
   citations: boolean
+  capabilities: ProviderCapabilities
   /** Whether it needs an API key (keys.ts resolves it). */
   needsKey: boolean
   /** Why it cannot be used right now (no key, not allowed here), or null. */
@@ -150,6 +185,10 @@ export interface RunConfig {
   citationsSupported: boolean
   /** Absent on runs made before 29 Nov 2026, which let the engine decide ("auto"). */
   searchMode?: "required" | "auto"
+  /** Since Sprint 2: what the engine supported when the run was planned. */
+  capabilities?: ProviderCapabilities
+  /** The site asked for required search but this engine cannot force it: search was only observed. */
+  searchNotForceable?: boolean
 }
 
 export interface PromptSnapshot {

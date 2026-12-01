@@ -1,3 +1,4 @@
+import { OPENAI_CAPABILITIES } from "./openai"
 import type { Provider, ProviderInput, ProviderResult } from "../types"
 
 /**
@@ -53,6 +54,7 @@ export const fakeProvider: Provider = {
   id: "fake",
   mode: "api",
   citations: true,
+  capabilities: { ...OPENAI_CAPABILITIES, docs: "local fake provider", checkedOn: "2026-12-01" },
   needsKey: false,
   unavailable() {
     return fakeAllowed() ? null : "The fake provider is for local testing only."

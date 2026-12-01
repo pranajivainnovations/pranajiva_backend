@@ -178,7 +178,8 @@ export async function runCosts(siteId: string, runId: string): Promise<RunCosts>
     )
     for (const m of missing) {
       const u = m.usage
-      await recordCosts(seoDb(), m.id, siteId, { inputTokens: Number(u.inputTokens) || 0, outputTokens: Number(u.outputTokens) || 0, searchCalls: Number(u.searchCalls) || 0 }, config.price)
+      const searches = Number(u.searchCallsCharged ?? u.searchCalls) || 0
+      await recordCosts(seoDb(), m.id, siteId, { inputTokens: Number(u.inputTokens) || 0, outputTokens: Number(u.outputTokens) || 0, searchCalls: searches }, config.price)
     }
   }
   const { rows } = await seoDb().query(
@@ -337,7 +338,7 @@ export async function listReconciliations(siteId: string): Promise<Reconciliatio
 /** API engines GEO knows about, and why one may have no column yet. */
 export const API_ENGINES: Array<{ provider: string; label: string; pending?: string }> = [
   { provider: "openai", label: "OpenAI API" },
-  { provider: "gemini", label: "Gemini API", pending: "Adapter not built yet (Sprint 2, stage 2)." },
+  { provider: "gemini", label: "Gemini API", pending: "No finished run yet — needs its key, a price with an assumed search maximum, and approval." },
   { provider: "perplexity", label: "Perplexity API", pending: "Adapter not built yet (Sprint 2, stage 4)." },
   { provider: "anthropic", label: "Claude API", pending: "Adapter not built yet (Sprint 2, stage 4)." },
 ]
@@ -386,7 +387,10 @@ export async function compareData(siteId: string): Promise<{ columns: CompareCol
     } catch (e) {
       reason = e instanceof Error ? e.message : String(e)
     }
-    if (kind === "api" && config.searchMode !== "required") limitations.push("Search was not required on this run.")
+    if (kind === "api" && config.searchNotForceable) limitations.push("This engine cannot be made to search: search was only observed, so it is not in the required-search comparison.")
+    else if (kind === "api" && config.searchMode !== "required") limitations.push("Search was not required on this run.")
+    if (kind === "api" && config.capabilities && !config.capabilities.searchCountReported)
+      limitations.push("The engine does not report how many searches it billed; cost is charged at the assumed maximum until a bill is reconciled.")
     if (kind === "app") limitations.push("Captured by hand in the consumer app; the model and location are what the app showed.")
     if (metrics?.marketElsewhere) limitations.push(`${metrics.marketElsewhere} answer(s) not for India (e.g. US shopping results).`)
     if (metrics?.protocolMismatch) limitations.push(`${metrics.protocolMismatch} answer(s) did not search although search was required; left out of the rates.`)
@@ -399,7 +403,7 @@ export async function compareData(siteId: string): Promise<{ columns: CompareCol
       at: new Date(run.created_at).toISOString(),
       model: kind === "api" ? config.model : null,
       searchMode: kind === "api" ? config.searchMode ?? "auto" : null,
-      market: kind === "api" ? `${config.country} (requested)` : null,
+      market: kind === "api" ? `${config.country} (requested; ${config.capabilities?.location ?? "approximate country"})` : null,
       promptSet: promptSet(run.prompts ?? []),
       questions: (run.prompts ?? []).length,
       metrics,

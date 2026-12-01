@@ -5,6 +5,7 @@ import { buildCitations, classifyBrand, isOwnedHost, normalizeUrl, summarizeCita
 import { computeMetrics, type MetricRow } from "../metrics"
 import { createRun, planRun } from "../plan"
 import { setProviderForTests } from "../providers"
+import { OPENAI_CAPABILITIES } from "../providers/openai"
 import { runGeo } from "../runner"
 import { meteredCost } from "../settings"
 import type { Provider, ProviderResult } from "../types"
@@ -241,7 +242,7 @@ const PJ02 = { inputTokens: 8533, outputTokens: 600, searchCalls: 1 }
 const PRICE = { input: 0.4, output: 1.6, perSearchCall: 10, searchBlockTokens: 8000, checkedOn: new Date().toISOString().slice(0, 10), source: "test" }
 
 function scripted(result: ProviderResult): void {
-  const p: Provider = { id: "fake", mode: "api", citations: true, needsKey: false, unavailable: () => null, call: async () => result }
+  const p: Provider = { id: "fake", mode: "api", citations: true, capabilities: OPENAI_CAPABILITIES, needsKey: false, unavailable: () => null, call: async () => result }
   setProviderForTests("fake", p)
 }
 
@@ -447,7 +448,7 @@ describe("Compare", () => {
     const { columns } = await compareData(pj)
     const by = Object.fromEntries(columns.map((c) => [c.key, c]))
     expect(by["api:openai"]).toMatchObject({ runId: null, metrics: null, reason: "No finished run yet." })
-    expect(by["api:gemini"].reason).toMatch(/stage 2/)
+    expect(by["api:gemini"].reason).toMatch(/needs its key, a price with an assumed search maximum, and approval/)
     expect(by["api:anthropic"].reason).toMatch(/stage 4/)
     expect(by["app:copilot"]).toMatchObject({ runId: null, reason: "No capture session yet." })
   })

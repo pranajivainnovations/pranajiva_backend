@@ -1,9 +1,10 @@
 import type { Provider, ProviderId } from "../types"
 import { fakeProvider } from "./fake"
+import { geminiProvider } from "./gemini"
 import { openAiProvider } from "./openai"
 
-/** Gemini, Claude and Perplexity join in Sprint 2, each behind its own GEO_* key. */
-const PROVIDERS: Record<ProviderId, Provider> = { openai: openAiProvider, fake: fakeProvider }
+/** Each engine behind its own GEO_* key. Perplexity and Claude follow in stage 4. */
+const PROVIDERS: Record<ProviderId, Provider> = { openai: openAiProvider, gemini: geminiProvider, fake: fakeProvider }
 
 const overrides = new Map<ProviderId, Provider>()
 

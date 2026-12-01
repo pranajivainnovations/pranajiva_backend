@@ -2,6 +2,7 @@ import { close, db, makeDue, rebuild, reset, setGeo, siteId, token } from "../__
 import { createRun, monthHeld, planRun } from "../plan"
 import { setProviderForTests } from "../providers"
 import { fakeCalls } from "../providers/fake"
+import { OPENAI_CAPABILITIES } from "../providers/openai"
 import { cancelRun, runGeo } from "../runner"
 import type { Provider, ProviderResult } from "../types"
 
@@ -20,6 +21,7 @@ function scripted(results: Array<ProviderResult | (() => ProviderResult)>): Prov
   const p = {
     id: "fake" as const,
     mode: "api" as const,
+    capabilities: OPENAI_CAPABILITIES,
     citations: true,
     calls: 0,
     needsKey: false,

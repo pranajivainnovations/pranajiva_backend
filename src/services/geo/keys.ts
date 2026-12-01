@@ -21,7 +21,7 @@ import { GeoError } from "./types"
 
 export const KEY_PROVIDERS = {
   openai: { label: "OpenAI", env: "GEO_OPENAI_API_KEY", prefix: "sk-", usable: true },
-  gemini: { label: "Google Gemini", env: "GEO_GEMINI_API_KEY", prefix: "AIza", usable: false },
+  gemini: { label: "Google Gemini", env: "GEO_GEMINI_API_KEY", prefix: "AIza", usable: true },
   anthropic: { label: "Anthropic Claude", env: "GEO_ANTHROPIC_API_KEY", prefix: "sk-ant-", usable: false },
   perplexity: { label: "Perplexity", env: "GEO_PERPLEXITY_API_KEY", prefix: "pplx-", usable: false },
 } as const
@@ -165,7 +165,10 @@ const RESPONSES_PERMISSION =
   "(on some dashboards requests are granted under “Model capabilities”); permission changes can take a few minutes. “List models” is not needed."
 
 async function checkKey(provider: KeyProvider, key: string): Promise<{ status: CheckStatus; note: string }> {
-  if (provider !== "openai") return { status: "unchecked", note: "This provider's key is checked when its connection arrives (Sprint 2)." }
+  /* Google documents no check that is known to be free, so none is made: the key is proved by the first approved smoke test. */
+  if (provider === "gemini")
+    return { status: "unchecked", note: "Saved, not checked: Google does not document a free way to test a key. The first approved smoke test shows whether it works." }
+  if (provider !== "openai") return { status: "unchecked", note: "This provider's key is checked when its connection arrives (stage 4)." }
   const models = await probe("https://api.openai.com/v1/models", key)
   if (models.kind === "invalid") throw new GeoError("OpenAI rejected this key (authentication failed). Check it was copied in full.")
   /* Empty body on purpose: with no model and no input there is nothing to generate or bill. */
