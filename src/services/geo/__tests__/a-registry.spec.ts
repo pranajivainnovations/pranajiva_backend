@@ -1,4 +1,4 @@
-import { GEO_INTEL_SEED_SQL } from "../../../migrations/1730500000000-GeoIntelligence"
+import { GEO_INTEL_SEED_SQL } from "../intel/migration-sql"
 import { close, db, rebuild, reset, setGeo, siteId, token, TODAY } from "../__testkit__"
 import { GEO_SEED_SQL } from "../../../migrations/1730000000000-GeoEngine"
 import { createRun, planRun } from "../plan"
