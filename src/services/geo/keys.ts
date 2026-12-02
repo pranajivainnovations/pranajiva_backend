@@ -31,24 +31,25 @@ export type KeyProvider = keyof typeof KEY_PROVIDERS
 const LABEL = "geo.provider_keys.v1"
 const PREFIX = "v1"
 
-function boxKey(): Buffer {
+function boxKey(label: string = LABEL): Buffer {
   const root = process.env.GEO_KEY_SECRET || process.env.COOKIE_SECRET || process.env.JWT_SECRET
   if (!root || root.length < 16) throw new GeoError("The server has no secret to encrypt keys with (COOKIE_SECRET or JWT_SECRET).")
-  return Buffer.from(hkdfSync("sha256", root, LABEL, LABEL, 32))
+  return Buffer.from(hkdfSync("sha256", root, label, label, 32))
 }
 
-export function sealKey(plaintext: string): string {
+/** label: each kind of secret is sealed under its own HKDF label, so one cannot open another. */
+export function sealKey(plaintext: string, label: string = LABEL): string {
   const iv = randomBytes(12)
-  const cipher = createCipheriv("aes-256-gcm", boxKey(), iv)
+  const cipher = createCipheriv("aes-256-gcm", boxKey(label), iv)
   const body = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()])
   return [PREFIX, iv.toString("base64url"), cipher.getAuthTag().toString("base64url"), body.toString("base64url")].join(":")
 }
 
-export function openKey(sealed: string): string | null {
+export function openKey(sealed: string, label: string = LABEL): string | null {
   const parts = String(sealed ?? "").split(":")
   if (parts.length !== 4 || parts[0] !== PREFIX) return null
   try {
-    const d = createDecipheriv("aes-256-gcm", boxKey(), Buffer.from(parts[1], "base64url"))
+    const d = createDecipheriv("aes-256-gcm", boxKey(label), Buffer.from(parts[1], "base64url"))
     d.setAuthTag(Buffer.from(parts[2], "base64url"))
     return Buffer.concat([d.update(Buffer.from(parts[3], "base64url")), d.final()]).toString("utf8")
   } catch {

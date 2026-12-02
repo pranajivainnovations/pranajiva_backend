@@ -24,6 +24,7 @@ import { GEO_INTEL_SEED_SQL, GEO_INTEL_SQL } from "./intel/migration-sql"
 import { GEO_SCHEDULE_SEED_SQL, GEO_SCHEDULE_SQL } from "./schedule/migration-sql"
 import { GEO_TRACKING_SEED_SQL, GEO_TRACKING_SQL } from "./intel/tracking-sql"
 import { GEO_QUERIES_SQL } from "./intel/queries-sql"
+import { SEO_CONNECTORS_SQL } from "../seo/connectors-sql"
 import { SEO_MONITOR_SQL } from "../../migrations/1729700000000-SeoMonitor"
 import { seoDb } from "../seo/db"
 import { resetFake } from "./providers/fake"
@@ -57,6 +58,7 @@ export async function rebuild(): Promise<void> {
   await db().query(GEO_TRACKING_SQL)
   await db().query(GEO_TRACKING_SEED_SQL)
   await db().query(GEO_QUERIES_SQL)
+  await db().query(SEO_CONNECTORS_SQL)
 }
 
 /** Between tests: empty the measurements, keep the seeded questions as they were. */

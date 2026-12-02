@@ -1,6 +1,7 @@
 import type { MedusaRequest, MedusaResponse } from "@medusajs/medusa"
 
 import { isValidOpsServiceKey, OPS_SERVICE_KEY_HEADER } from "../../../services/baker-portal/ops-service-auth"
+import { connectorKeyStatus, removeConnectorKey, saveConnectorKey } from "../../../services/seo/connector-keys"
 import { isMissingSchema, SeoError } from "../../../services/seo/db"
 import { queueContentChange, retryNow, scanNow, submitNow } from "../../../services/seo/indexnow"
 import { muteFinding, saveSite, setSiteEnabled, startRun, unmuteFinding } from "../../../services/seo/monitor"
@@ -17,6 +18,9 @@ import { muteFinding, saveSite, setSiteEnabled, startRun, unmuteFinding } from "
  *   indexnow_retry  { siteId, urls?[] }         failed/skipped pages (all, or these) back in the queue, sent now
  *   indexnow_content { site, items[{path,reason}] } the OPS CMS published/unpublished/deleted Knowledge pages
  *   indexnow_scan   { siteId }                  compare the sitemap now instead of at the half-hour, then send
+ *   connector_keys  { siteId }                  which reporting connectors have a key (last four only; never the key)
+ *   connector_key_save   { siteId, connector, key }  seal and store a key after a free read-only check
+ *   connector_key_delete { siteId, connector }
  */
 
 const UUID = /^[0-9a-f-]{36}$/i
@@ -69,6 +73,16 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
         return
       case "indexnow_scan":
         res.json(await scanNow(siteId(), opsUserId))
+        return
+      case "connector_keys":
+        res.json(await connectorKeyStatus(siteId()))
+        return
+      case "connector_key_save":
+        res.json(await saveConnectorKey(siteId(), body.connector, body.key, opsUserId))
+        return
+      case "connector_key_delete":
+        await removeConnectorKey(siteId(), body.connector, opsUserId)
+        res.json({ ok: true })
         return
       default:
         res.status(400).json({ error: "Unknown action." })
