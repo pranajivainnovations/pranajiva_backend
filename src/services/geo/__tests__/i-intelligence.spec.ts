@@ -113,6 +113,8 @@ async function baseline(): Promise<string> {
   const plan = await planRun({ siteId: pj, keys })
   const run = await createRun({ siteId: pj, keys, clientToken: token(), confirmedMaxCost: plan.maxCost, by: BY })
   await runGeo()
+  /* Sprint 3: a run is a measurement only once designated (here, as the baseline). */
+  await db().query(`UPDATE geo.runs SET purpose = 'baseline', observation_window = '2026-12-01' WHERE id = $1`, [run.runId])
   return run.runId
 }
 

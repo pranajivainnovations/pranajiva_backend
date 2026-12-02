@@ -228,22 +228,46 @@ ssh -i "$PEM_PATH" "$REMOTE_HOST" "cd ${REMOTE_DIR} && docker compose ps"
 
 # A deploy that ends in "Done" while the container is crash-looping is worse than one that fails
 # loudly — you go and do something else. Poll the store API until it answers.
-echo "==> Verifying the backend is actually answering..."
+#
+# Medusa on this 2-core host has taken ~2.5 minutes to start after a deploy (2 Dec 2026), so the
+# readiness window is 300 s (READY_TIMEOUT to change it). Real failures are still caught early:
+# the container exiting, or restarting (a crash loop), fails at once with its last log lines. The
+# wait runs in ONE ssh session on the server that prints progress, so the connection never sits
+# idle (idle sessions were being reset) and there is no new ssh connection every few seconds.
+READY_TIMEOUT="${READY_TIMEOUT:-300}"
+# The URL that proves the backend is serving; overridable only to test this check itself.
+READY_URL="${READY_URL:-http://localhost:${PORT:-9001}/store/crossfriend/taxonomy}"
+echo "==> Verifying the backend is actually answering (up to ${READY_TIMEOUT}s)..."
 HEALTH_OK=0
-for attempt in $(seq 1 20); do
-  if ssh -i "$PEM_PATH" "$REMOTE_HOST" \
-      "curl -fsS -o /dev/null --max-time 5 http://localhost:\${PORT:-9001}/store/crossfriend/taxonomy" 2>/dev/null; then
-    HEALTH_OK=1
-    break
-  fi
-  sleep 3
-done
+if ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -i "$PEM_PATH" "$REMOTE_HOST" "
+  limit=${READY_TIMEOUT}; waited=0
+  restarts0=\$(docker inspect -f '{{.RestartCount}}' ${SERVICE_NAME} 2>/dev/null | tr -d '[:space:]'); restarts0=\${restarts0:-0}
+  while [ \$waited -lt \$limit ]; do
+    if curl -fsS -o /dev/null --max-time 5 ${READY_URL} 2>/dev/null; then
+      echo \"    answering after \${waited}s\"; exit 0
+    fi
+    state=\$(docker inspect -f '{{.State.Status}}' ${SERVICE_NAME} 2>/dev/null || echo missing)
+    restarts=\$(docker inspect -f '{{.RestartCount}}' ${SERVICE_NAME} 2>/dev/null | tr -d '[:space:]'); restarts=\${restarts:-0}
+    if [ \"\$state\" != running ] || [ \"\$restarts\" != \"\$restarts0\" ]; then
+      echo \"    container is \$state (restarts \$restarts0 -> \$restarts) — not a slow start, a failure:\"
+      docker logs --tail=40 ${SERVICE_NAME} 2>&1 | sed 's/^/      /'
+      exit 2
+    fi
+    if [ \$((waited % 30)) -eq 0 ]; then echo \"    still starting (\${waited}s, container \$state)\"; fi
+    sleep 5; waited=\$((waited + 5))
+  done
+  echo \"    no answer after \${limit}s; last log lines:\"
+  docker logs --tail=40 ${SERVICE_NAME} 2>&1 | sed 's/^/      /'
+  exit 1
+"; then
+  HEALTH_OK=1
+fi
 
 echo
 if [ "$HEALTH_OK" = "1" ]; then
   echo "Deployed ${IMAGE_NAME}:latest to ${REMOTE_HOST} — backend is responding."
 else
-  echo "WARNING: image deployed, but the backend did not answer within 60s."
+  echo "WARNING: image deployed, but the backend is not answering (see above)."
   echo "Check the logs:"
   echo "  ssh -i ${PEM_PATH} ${REMOTE_HOST} 'cd ${REMOTE_DIR} && docker compose logs --tail=80 ${SERVICE_NAME}'"
   exit 1

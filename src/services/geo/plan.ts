@@ -3,6 +3,7 @@ import { resolveKey } from "./keys"
 import { getProvider } from "./providers"
 import { fakeAllowed } from "./providers/fake"
 import { INSTRUCTION, MAX_ATTEMPTS, maxCostPerRequest, PRICE_MAX_AGE_DAYS, priceFor, priceKey, priceStale, readGeoSettings, type GeoSettings } from "./settings"
+import { windowAt } from "./schedule/window"
 import { GeoError, HELD_STATES, type PromptSnapshot, type ProviderId, type RunConfig } from "./types"
 
 /**
@@ -42,6 +43,46 @@ export interface PlanInput {
   /** Ask a different engine than the site's default (fresh runs only); its own price applies. */
   provider?: string | null
   model?: string | null
+  /** What the run is for (Sprint 3). Manual runs default to "exploration"; only weekly/baseline runs are measurements. */
+  purpose?: RunPurpose | null
+  /** The observation week (window key) a weekly run belongs to. */
+  observationWindow?: string | null
+  /** The person saw the duplicate-observation warning and still wants this run. */
+  allowDuplicate?: boolean
+  /** Internal: a dispatch of the weekly schedule (never set from the API). */
+  scheduled?: boolean
+}
+
+export type RunPurpose = "baseline" | "weekly" | "smoke" | "exploration" | "retry" | "capture"
+/** Purposes a person can choose when starting a run by hand. Baseline is only ever designated. */
+export const MANUAL_PURPOSES: RunPurpose[] = ["exploration", "smoke", "weekly"]
+
+/**
+ * An existing measurement for this engine in the given week: a baseline or weekly run that was not
+ * cancelled, blocked or failed outright, or a scheduled dispatch already sent. Used to stop a second,
+ * accidental full observation of the same week.
+ */
+export async function existingObservation(db: Q, siteId: string, provider: string, windowKey: string): Promise<{ runId: string; purpose: string } | null> {
+  const { rows } = await db.query(
+    `SELECT u.id, u.purpose FROM geo.runs u
+      WHERE u.site_id = $1 AND u.config->>'provider' = $2 AND u.observation_window = $3 AND u.purpose IN ('baseline', 'weekly')
+        AND u.status NOT IN ('cancelled', 'budget_blocked', 'failed')
+      ORDER BY u.created_at DESC LIMIT 1`,
+    [siteId, provider, windowKey]
+  )
+  return rows[0] ? { runId: rows[0].id, purpose: rows[0].purpose } : null
+}
+
+/** The window key of the current week under the site's latest schedule version, if it has one. */
+async function currentWindowKey(db: Q, siteId: string, now = new Date()): Promise<string | null> {
+  try {
+    const { rows } = await db.query(`SELECT weekday, local_time, timezone, window_hours FROM geo.schedules WHERE site_id = $1 ORDER BY version DESC LIMIT 1`, [siteId])
+    if (!rows[0]) return null
+    return windowAt({ weekday: rows[0].weekday, localTime: rows[0].local_time, timezone: rows[0].timezone, windowHours: rows[0].window_hours }, now).key
+  } catch (e: any) {
+    if (e?.code === "42P01") return null
+    throw e
+  }
 }
 
 export interface Plan {
@@ -49,7 +90,9 @@ export interface Plan {
   blockers: string[]
   /** Not blocking, but the operator must see them before confirming (e.g. a cost ceiling the engine cannot enforce). */
   warnings: string[]
-  trigger: "manual" | "retry"
+  trigger: "manual" | "retry" | "schedule"
+  purpose: RunPurpose
+  observationWindow: string | null
   provider: string
   model: string
   prompts: PromptSnapshot[]
@@ -215,6 +258,31 @@ export async function planRun(input: PlanInput, db: Q = seoDb()): Promise<Plan> 
   const searchNotForceable = Boolean(caps && !caps.searchForcing && (retryMode ?? s.searchMode) === "required")
   if (searchNotForceable) warnings.push(`${provider!.id} cannot be made to search. Search will only be observed, and this run will not be compared with required-search runs.`)
 
+  /* What the run is for, and whether it would be a second observation of the same engine and week. */
+  const scheduled = Boolean(input.scheduled)
+  const purpose: RunPurpose = retry ? "retry" : scheduled ? "weekly" : (input.purpose ?? "exploration")
+  if (!retry && !scheduled && !MANUAL_PURPOSES.includes(purpose)) throw new GeoError("A run started by hand is exploration, smoke or weekly; a baseline is only ever designated.")
+  let observationWindow: string | null = null
+  if (!retry) {
+    const week = input.observationWindow ?? (await currentWindowKey(db, input.siteId))
+    if (purpose === "weekly") {
+      if (!week || !/^\d{4}-\d{2}-\d{2}$/.test(week)) blockers.push("A weekly run belongs to an observation week: set up the weekly schedule first.")
+      else {
+        observationWindow = week
+        const seen = await existingObservation(db, input.siteId, base.provider, week)
+        if (seen) blockers.push(`The week of ${week} already has a ${seen.purpose} observation for ${base.provider} (run ${seen.runId.slice(0, 8)}). A second one is not taken.`)
+      }
+    } else if (week && prompts.length) {
+      const seen = await existingObservation(db, input.siteId, base.provider, week)
+      const { rows: active } = await db.query(`SELECT COUNT(*)::int AS n FROM geo.prompts WHERE site_id = $1 AND active`, [input.siteId])
+      if (seen && prompts.length >= active[0].n) {
+        const msg = `${base.provider} already has an observation for the week of ${week} (run ${seen.runId.slice(0, 8)}). This would ask every question again at full cost, and it is not counted as a measurement.`
+        if (input.allowDuplicate) warnings.push(`${msg} Running anyway, as exploration.`)
+        else blockers.push(`${msg} Confirm “run anyway” to proceed.`)
+      }
+    }
+  }
+
   const requests = prompts.reduce((n, p) => n + p.repeats, 0)
   if (requests > 500) blockers.push("More than 500 requests in one run — split it.")
   const perRequestMax = price ? maxCostPerRequest(base, price) : 0
@@ -257,7 +325,9 @@ export async function planRun(input: PlanInput, db: Q = seoDb()): Promise<Plan> 
     ok: blockers.length === 0,
     blockers,
     warnings,
-    trigger: retry ? "retry" : "manual",
+    trigger: retry ? "retry" : scheduled ? "schedule" : "manual",
+    purpose,
+    observationWindow,
     provider: base.provider,
     model: base.model,
     prompts,
@@ -296,9 +366,21 @@ export async function createRun(
     if (!plan.ok || !plan.config) throw new GeoError(plan.blockers.join(" "))
     if (!(Number(input.confirmedMaxCost) + 1e-9 >= plan.maxCost)) throw new GeoError(`The maximum cost is now ${money(plan.maxCost)}. Check the preview again.`)
     const { rows } = await client.query(
-      `INSERT INTO geo.runs (site_id, trigger, retry_of, client_token, config, prompts, planned, max_cost, budget_month, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, ${MONTH_SQL}, $9) RETURNING id`,
-      [input.siteId, plan.trigger, input.retryOf ?? null, input.clientToken, JSON.stringify(plan.config), JSON.stringify(plan.prompts), plan.requests, plan.maxCost, input.by]
+      `INSERT INTO geo.runs (site_id, trigger, retry_of, client_token, config, prompts, planned, max_cost, budget_month, created_by, purpose, observation_window)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, ${MONTH_SQL}, $9, $10, $11) RETURNING id`,
+      [
+        input.siteId,
+        plan.trigger,
+        input.retryOf ?? null,
+        input.clientToken,
+        JSON.stringify(plan.config),
+        JSON.stringify(plan.prompts),
+        plan.requests,
+        plan.maxCost,
+        input.by,
+        plan.purpose,
+        plan.observationWindow,
+      ]
     )
     const runId = rows[0].id as string
     for (const p of plan.prompts) {

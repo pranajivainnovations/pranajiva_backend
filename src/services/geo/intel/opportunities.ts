@@ -260,7 +260,11 @@ export function matchPages(question: string, pages: OppPage[], category = "produ
     if (!matched.length) continue
     const raw = kw.reduce((n, k) => n + (weight.get(k) ?? 0) * (has(f, k, "slug") || has(f, k, "title") ? 1 : has(f, k, "desc") ? 0.35 : 0), 0) / total
     const fit = intent.primary.includes(type) ? 1.15 : intent.secondary.includes(type) ? 0.85 : 0.45
-    const confidence = Math.round(Math.min(1, raw * fit * (hub ? 0.85 : 1) * unknownPenalty) * 100) / 100
+    let confidence = Math.round(Math.min(1, raw * fit * (hub ? 0.85 : 1) * unknownPenalty) * 100) / 100
+    /* One common word is never enough to call a page the answer ("powder" on a hair-powder page for a
+       beetroot face-pack question): it needs two of the question's words, or one that is rare here. */
+    const specific = matched.some((k) => (df.get(k) ?? 0) <= pages.length * 0.25)
+    if (matched.length < 2 && !specific) confidence = Math.min(confidence, Math.round((PAGE_CONFIDENCE - 0.01) * 100) / 100)
     if (confidence < PAGE_PARTIAL) continue
     scored.push({ ...p, matched, pageType: type, confidence })
   }

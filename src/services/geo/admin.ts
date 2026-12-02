@@ -169,23 +169,32 @@ const dayIn = (at: Date, tz: string) => new Date(at.getTime() + (tz === "Asia/Ko
  * A run's costs, side by side. Revisions are computed from stored usage and the run's frozen price
  * on first view (idempotent, no provider call); nothing recorded is overwritten.
  */
+/**
+ * Every costing algorithm's figure for each metered answer — one run, or the whole site. Insert-only
+ * (ON CONFLICT DO NOTHING): a recorded or earlier figure is never changed. Called before costs are
+ * shown or compared with a bill, so a comparison never depends on someone having opened a run page
+ * (the November runs had no cost-v2 until 2 Dec 2026 for exactly that reason).
+ */
+export async function ensureCostRevisions(siteId: string, runId: string | null = null): Promise<number> {
+  const { rows: missing } = await seoDb().query(
+    `SELECT r.id, r.usage, u.config->'price' AS price FROM geo.requests r JOIN geo.runs u ON u.id = r.run_id AND u.site_id = r.site_id
+      WHERE r.site_id = $1 AND ($2::uuid IS NULL OR r.run_id = $2) AND r.mode = 'api' AND r.usage->>'basis' = 'metered' AND u.config ? 'price'
+        AND NOT EXISTS (SELECT 1 FROM geo.cost_revisions c WHERE c.request_id = r.id AND c.algorithm = $3)`,
+    [siteId, runId, COST_ALGORITHMS.v2]
+  )
+  for (const m of missing) {
+    const u = m.usage
+    const searches = Number(u.searchCallsCharged ?? u.searchCalls) || 0
+    await recordCosts(seoDb(), m.id, siteId, { inputTokens: Number(u.inputTokens) || 0, outputTokens: Number(u.outputTokens) || 0, searchCalls: searches }, m.price)
+  }
+  return missing.length
+}
+
 export async function runCosts(siteId: string, runId: string): Promise<RunCosts> {
   const { rows: run } = await seoDb().query(`SELECT max_cost, config FROM geo.runs WHERE id = $1 AND site_id = $2`, [runId, siteId])
   if (!run[0]) throw new GeoError("That run was not found.")
   const config = run[0].config as RunConfig
-  if (config.price) {
-    const { rows: missing } = await seoDb().query(
-      `SELECT r.id, r.usage FROM geo.requests r
-        WHERE r.run_id = $1 AND r.site_id = $2 AND r.mode = 'api' AND r.usage->>'basis' = 'metered'
-          AND NOT EXISTS (SELECT 1 FROM geo.cost_revisions c WHERE c.request_id = r.id AND c.algorithm = $3)`,
-      [runId, siteId, COST_ALGORITHMS.v2]
-    )
-    for (const m of missing) {
-      const u = m.usage
-      const searches = Number(u.searchCallsCharged ?? u.searchCalls) || 0
-      await recordCosts(seoDb(), m.id, siteId, { inputTokens: Number(u.inputTokens) || 0, outputTokens: Number(u.outputTokens) || 0, searchCalls: searches }, config.price)
-    }
-  }
+  if (config.price) await ensureCostRevisions(siteId, runId)
   const { rows } = await seoDb().query(
     `SELECT COALESCE(SUM(CASE WHEN r.state IN ('queued','running','retry_wait','uncertain') THEN r.reserved_cost ELSE COALESCE(r.actual_cost, r.reserved_cost) END), 0)::float AS held,
             COUNT(*) FILTER (WHERE r.usage->>'basis' = 'metered')::int AS metered,
@@ -297,6 +306,7 @@ export interface ReconciliationView {
 
 /** Every entry, newest first, beside what OPS recorded for the same provider and period. */
 export async function listReconciliations(siteId: string): Promise<ReconciliationView[]> {
+  await ensureCostRevisions(siteId)
   const inPeriod = `r.provider = g.provider AND (r.finished_at AT TIME ZONE g.period_tz)::date BETWEEN g.period_start AND g.period_end`
   const { rows } = await seoDb().query(
     `SELECT g.*, g.period_start::text AS start_day, g.period_end::text AS end_day, g.amount::text AS amount_text,

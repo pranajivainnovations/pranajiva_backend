@@ -4,7 +4,7 @@ import { isValidOpsServiceKey, OPS_SERVICE_KEY_HEADER } from "../../../services/
 import { addReconciliation, backfillEntities, compareData, listReconciliations, reviewBrand, runCosts, runMetrics, saveGeoSettings } from "../../../services/geo/admin"
 import { attachScreenshot, captureAnswer, captureNoAnswer, closeCapture, correctMarket, startCapture, voidCapture } from "../../../services/geo/capture"
 import { deleteKey, keyEvents, keyStatus, saveKey } from "../../../services/geo/keys"
-import { createRun, planRun } from "../../../services/geo/plan"
+import { createRun, planRun, type RunPurpose } from "../../../services/geo/plan"
 import { addPrompt, addVersion, setPromptActive } from "../../../services/geo/questions"
 import { cancelRun, runGeo } from "../../../services/geo/runner"
 import { listExtractions, previewExtraction, runExtractions, saveAiSettings, startExtraction } from "../../../services/geo/intel/ai-extract"
@@ -27,6 +27,9 @@ import {
   setSourceLabel,
   sourcesView,
 } from "../../../services/geo/intel/service"
+import { designateRun, disableSchedule, enableSchedule, saveSchedule, scheduleView } from "../../../services/geo/schedule/service"
+import { getTrendSnapshot, listTrendSnapshots, snapshotTrends, trendsView } from "../../../services/geo/trends"
+import { closeSet, createValidationSet, labelItem, listValidationSets, validationReport } from "../../../services/geo/validation"
 import { GeoError } from "../../../services/geo/types"
 import { isMissingSchema } from "../../../services/seo/db"
 
@@ -121,6 +124,10 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
       requestIds,
       provider: body.provider ? String(body.provider) : null,
       model: body.model ? String(body.model) : null,
+      /* Validated by planRun: exploration, smoke or weekly. "scheduled" is never taken from a request. */
+      purpose: body.purpose ? (String(body.purpose) as RunPurpose) : null,
+      observationWindow: body.observationWindow ? String(body.observationWindow) : null,
+      allowDuplicate: body.allowDuplicate === true,
     }
   }
 
@@ -273,6 +280,50 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
       }
       case "ai_list":
         res.json({ extractions: await listExtractions(id("siteId", "siteId")) })
+        return
+      /* ── Sprint 3A: weekly schedule (off by default) ── */
+      case "schedule":
+        res.json(await scheduleView(id("siteId", "siteId")))
+        return
+      case "schedule_save":
+        res.json(await saveSchedule(id("siteId", "siteId"), body, opsUserId))
+        return
+      case "schedule_enable":
+        res.json(await enableSchedule(id("siteId", "siteId"), { version: body.version, scopeHash: body.scopeHash }, opsUserId))
+        return
+      case "schedule_disable":
+        res.json(await disableSchedule(id("siteId", "siteId"), body.reason, opsUserId))
+        return
+      case "run_purpose":
+        res.json(await designateRun(id("siteId", "siteId"), id("runId", "The run"), { purpose: body.purpose, window: body.window, note: body.note }, opsUserId))
+        return
+      /* ── Sprint 3B: trends, frozen reports, independent accuracy checks ── */
+      case "trends":
+        res.json(await trendsView(id("siteId", "siteId")))
+        return
+      case "trend_snapshot":
+        res.json(await snapshotTrends(id("siteId", "siteId"), body.reason, opsUserId))
+        return
+      case "trend_snapshots":
+        res.json({ snapshots: await listTrendSnapshots(id("siteId", "siteId")) })
+        return
+      case "trend_snapshot_get":
+        res.json(await getTrendSnapshot(id("siteId", "siteId"), id("snapshotId", "The report")))
+        return
+      case "validation_create":
+        res.json(await createValidationSet(id("siteId", "siteId"), { runIds: body.runIds, name: body.name }, opsUserId))
+        return
+      case "validation_sets":
+        res.json({ sets: await listValidationSets(id("siteId", "siteId")) })
+        return
+      case "validation_get":
+        res.json(await validationReport(id("siteId", "siteId"), id("setId", "The check")))
+        return
+      case "validation_label":
+        res.json(await labelItem(id("siteId", "siteId"), id("setId", "The check"), body, opsUserId))
+        return
+      case "validation_close":
+        res.json(await closeSet(id("siteId", "siteId"), id("setId", "The check"), opsUserId))
         return
       case "key_status":
         res.json({ keys: await keyStatus(), events: await keyEvents() })

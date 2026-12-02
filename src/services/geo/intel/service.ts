@@ -46,14 +46,17 @@ export interface ScopeRun {
  * the latest one on a tie. A three-question smoke test never displaces a full 25-question run.
  */
 export async function scopeRuns(siteId: string): Promise<ScopeRun[]> {
+  /* Sprint 3: the designated observations, never "the run with the most answers": per engine the
+     latest finished baseline or weekly run, and per app the latest capture session. Smoke tests,
+     explorations and retries are not in scope (a run can still be analysed by its id). */
   const { rows } = await seoDb().query(
     `SELECT DISTINCT ON (u.config->>'provider', u.trigger = 'capture') u.id, u.trigger, u.config->>'provider' AS provider, u.config->>'model' AS model, u.created_at,
             (SELECT COUNT(*) FROM geo.requests r WHERE r.run_id = u.id AND r.site_id = u.site_id AND COALESCE(LENGTH(r.answer), 0) > 0 AND r.state <> 'cancelled')::int AS answers
        FROM geo.runs u
-      WHERE u.site_id = $1 AND u.status IN ('completed', 'partial', 'running') AND u.trigger IN ('manual', 'retry', 'capture')
-        AND (u.trigger = 'capture' OR u.status <> 'running')
-      ORDER BY u.config->>'provider', u.trigger = 'capture',
-               (SELECT COUNT(*) FROM geo.requests r WHERE r.run_id = u.id AND COALESCE(LENGTH(r.answer), 0) > 0 AND r.state <> 'cancelled') DESC, u.created_at DESC`,
+      WHERE u.site_id = $1
+        AND ((u.purpose IN ('baseline', 'weekly') AND u.trigger <> 'capture' AND u.status IN ('completed', 'partial'))
+             OR (u.purpose = 'capture' AND u.trigger = 'capture' AND u.status IN ('completed', 'partial', 'running')))
+      ORDER BY u.config->>'provider', u.trigger = 'capture', u.created_at DESC`,
     [siteId]
   )
   return rows

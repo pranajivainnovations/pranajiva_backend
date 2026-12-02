@@ -96,8 +96,8 @@ export async function startCapture(siteId: string, input: { app?: unknown; keys?
     unrelatedEntities: s.unrelatedEntities,
   }
   const { rows: run } = await seoDb().query(
-    `INSERT INTO geo.runs (site_id, trigger, status, config, prompts, planned, max_cost, cost, budget_month, created_by, started_at)
-     VALUES ($1, 'capture', 'running', $2, $3, $4, 0, 0, (date_trunc('month', NOW() AT TIME ZONE 'Asia/Kolkata'))::date, $5, NOW()) RETURNING id`,
+    `INSERT INTO geo.runs (site_id, trigger, status, config, prompts, planned, max_cost, cost, budget_month, created_by, started_at, purpose)
+     VALUES ($1, 'capture', 'running', $2, $3, $4, 0, 0, (date_trunc('month', NOW() AT TIME ZONE 'Asia/Kolkata'))::date, $5, NOW(), 'capture') RETURNING id`,
     [siteId, JSON.stringify(config), JSON.stringify(prompts), prompts.length, by]
   )
   return { runId: run[0].id, questions: prompts.length }

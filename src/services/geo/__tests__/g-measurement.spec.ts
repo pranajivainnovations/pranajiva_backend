@@ -326,6 +326,33 @@ describe("reconciliation", () => {
     expect(await listReconciliations(cf)).toEqual([])
   })
 
+  it("a bill is compared on cost-v2 even for answers recorded before cost-v2 existed: the missing figure is added, nothing is changed", async () => {
+    /* Shaped like the 28 Nov runs: an answer with only its cost-v1 figure, whose run page was never opened. */
+    const { rows: pv } = await db().query(`SELECT v.id FROM geo.prompt_versions v WHERE v.site_id = $1 LIMIT 1`, [pj])
+    const config = { provider: "openai", mode: "api", model: "gpt-4.1-mini", price: { ...PRICE, key: "openai:gpt-4.1-mini" } }
+    const { rows: run } = await db().query(
+      `INSERT INTO geo.runs (site_id, trigger, status, config, prompts, planned, max_cost, cost, budget_month) VALUES ($1, 'manual', 'completed', $2, '[]', 1, 1, 0.017573, '2026-11-01') RETURNING id`,
+      [pj, JSON.stringify(config)]
+    )
+    const { rows: req } = await db().query(
+      `INSERT INTO geo.requests (run_id, site_id, prompt_version_id, provider, mode, model, state, reserved_cost, actual_cost, usage, finished_at)
+       VALUES ($1, $2, $3, 'openai', 'api', 'gpt-4.1-mini', 'succeeded', 0.1, 0.017573, $4, '2026-11-28T20:40:00Z') RETURNING id`,
+      [run[0].id, pj, pv[0].id, JSON.stringify({ ...PJ02, basis: "metered" })]
+    )
+    await db().query(`INSERT INTO geo.cost_revisions (request_id, site_id, algorithm, amount_micros, status, basis) VALUES ($1, $2, 'cost-v1', 17573, 'recorded', '{}')`, [req[0].id, pj])
+    await addReconciliation(pj, { provider: "openai", periodStart: "2026-11-28", periodEnd: "2026-11-29", amountUsd: "0.014373", provenance: "OpenAI cost export" }, BY)
+    const [e] = await listReconciliations(pj)
+    expect(e.ops).toMatchObject({ recordedV1: 0.017573, provisionalV2: 0.014373, requests: 1 })
+    expect(e.match).toBe("v2")
+    const { rows } = await db().query(`SELECT algorithm, amount_micros::int AS a, status FROM geo.cost_revisions WHERE request_id = $1 ORDER BY algorithm`, [req[0].id])
+    expect(rows).toEqual([
+      { algorithm: "cost-v1", a: 17573, status: "recorded" },
+      { algorithm: "cost-v2", a: 14373, status: "provisional" },
+    ])
+    await listReconciliations(pj)
+    expect((await db().query(`SELECT COUNT(*)::int AS n FROM geo.cost_revisions WHERE request_id = $1`, [req[0].id])).rows[0].n).toBe(2)
+  })
+
   it("refuses an entry without provenance, a reversed period, a negative or over-precise amount, or an unknown time zone", async () => {
     const base = { provider: "openai", periodStart: "2026-11-01", periodEnd: "2026-11-30", amountUsd: "1", provenance: "export" }
     await expect(addReconciliation(pj, { ...base, provenance: "" }, BY)).rejects.toThrow(/where the figure comes from/)
