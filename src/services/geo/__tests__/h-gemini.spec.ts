@@ -259,7 +259,20 @@ describe("the Gemini key", () => {
     mockFetch([{ status: 200, body: {} }])
     const r = await saveKey("gemini", "AIzaSyTestKeyNotReal000000000000000", "t")
     expect(r.status).toBe("unchecked")
-    expect(r.note).toMatch(/does not document a free way/)
+    expect(r.note).toMatch(/pending until the approved smoke test/)
     expect(calls).toHaveLength(0)
+  })
+
+  it("accepts the newer AI Studio auth keys that start with \"AQ.\"", async () => {
+    process.env.GEO_KEY_SECRET = "test-only-secret-0000000000000000"
+    mockFetch([{ status: 200, body: {} }])
+    const r = await saveKey("gemini", "AQ.TestAuthKeyNotReal0000000000000000", "t")
+    expect(r.status).toBe("unchecked")
+    expect(calls).toHaveLength(0)
+  })
+
+  it("rejects a key in neither Google format and names both", async () => {
+    process.env.GEO_KEY_SECRET = "test-only-secret-0000000000000000"
+    await expect(saveKey("gemini", "sk-NotAGoogleKey000000000000000000", "t")).rejects.toThrow(/“AIza” or “AQ\.”/)
   })
 })

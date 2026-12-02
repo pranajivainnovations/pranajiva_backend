@@ -20,10 +20,11 @@ import { GeoError } from "./types"
  */
 
 export const KEY_PROVIDERS = {
-  openai: { label: "OpenAI", env: "GEO_OPENAI_API_KEY", prefix: "sk-", usable: true },
-  gemini: { label: "Google Gemini", env: "GEO_GEMINI_API_KEY", prefix: "AIza", usable: true },
-  anthropic: { label: "Anthropic Claude", env: "GEO_ANTHROPIC_API_KEY", prefix: "sk-ant-", usable: false },
-  perplexity: { label: "Perplexity", env: "GEO_PERPLEXITY_API_KEY", prefix: "pplx-", usable: false },
+  openai: { label: "OpenAI", env: "GEO_OPENAI_API_KEY", prefixes: ["sk-"], usable: true },
+  /* Google AI Studio has issued "AQ." auth keys by default since 28 May 2026; older standard keys start "AIza". */
+  gemini: { label: "Google Gemini", env: "GEO_GEMINI_API_KEY", prefixes: ["AIza", "AQ."], usable: true },
+  anthropic: { label: "Anthropic Claude", env: "GEO_ANTHROPIC_API_KEY", prefixes: ["sk-ant-"], usable: false },
+  perplexity: { label: "Perplexity", env: "GEO_PERPLEXITY_API_KEY", prefixes: ["pplx-"], usable: false },
 } as const
 export type KeyProvider = keyof typeof KEY_PROVIDERS
 
@@ -167,7 +168,7 @@ const RESPONSES_PERMISSION =
 async function checkKey(provider: KeyProvider, key: string): Promise<{ status: CheckStatus; note: string }> {
   /* Google documents no check that is known to be free, so none is made: the key is proved by the first approved smoke test. */
   if (provider === "gemini")
-    return { status: "unchecked", note: "Saved, not checked: Google does not document a free way to test a key. The first approved smoke test shows whether it works." }
+    return { status: "unchecked", note: "Saved, not yet validated: Google offers no free way to test a key, so validation is pending until the approved smoke test." }
   if (provider !== "openai") return { status: "unchecked", note: "This provider's key is checked when its connection arrives (stage 4)." }
   const models = await probe("https://api.openai.com/v1/models", key)
   if (models.kind === "invalid") throw new GeoError("OpenAI rejected this key (authentication failed). Check it was copied in full.")
@@ -202,7 +203,9 @@ export async function saveKey(
   const key = String(raw ?? "").trim()
   const meta = KEY_PROVIDERS[provider]
   if (key.length < 20 || key.length > 300 || /\s/.test(key)) throw new GeoError("That does not look like an API key.")
-  if (!key.startsWith(meta.prefix)) throw new GeoError(`${meta.label} keys start with “${meta.prefix}”.`)
+  const prefixes: readonly string[] = meta.prefixes
+  if (!prefixes.some((p) => key.startsWith(p)))
+    throw new GeoError(`${meta.label} keys start with ${prefixes.map((p) => `“${p}”`).join(" or ")}. Check the whole key was copied, with nothing before it.`)
   const check = await checkKey(provider, key)
   const { rows } = await seoDb().query(
     `INSERT INTO geo.provider_keys (provider, sealed, last4, saved_by, saved_at, check_status, check_note, checked_at)
