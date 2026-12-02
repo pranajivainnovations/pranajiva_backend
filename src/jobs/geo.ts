@@ -1,5 +1,6 @@
 import type { ScheduledJobArgs, ScheduledJobConfig } from "@medusajs/medusa"
 
+import { runExtractions } from "../services/geo/intel/ai-extract"
 import { runGeo } from "../services/geo/runner"
 import { isMissingSchema } from "../services/seo/db"
 
@@ -13,6 +14,9 @@ export default async function geoRunner({ container }: ScheduledJobArgs): Promis
   try {
     const r = await runGeo()
     if (r?.sent) logger.info(`[geo] ${r.sent} request(s) processed`)
+    /* Optional AI extraction: only extractions a person approved are queued; nothing else is sent. */
+    const x = await runExtractions()
+    if (x.sent) logger.info(`[geo] ${x.sent} answer(s) sent for AI extraction`)
   } catch (error) {
     if (!isMissingSchema(error)) logger.error(`[geo] ${error instanceof Error ? error.message : error}`)
   }

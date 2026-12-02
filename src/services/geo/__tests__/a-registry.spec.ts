@@ -1,3 +1,4 @@
+import { GEO_INTEL_SEED_SQL } from "../../../migrations/1730500000000-GeoIntelligence"
 import { close, db, rebuild, reset, setGeo, siteId, token, TODAY } from "../__testkit__"
 import { GEO_SEED_SQL } from "../../../migrations/1730000000000-GeoEngine"
 import { createRun, planRun } from "../plan"
@@ -38,9 +39,11 @@ describe("seed", () => {
   it("is idempotent", async () => {
     await db().query(GEO_SEED_SQL)
     await db().query(GEO_SEED_SQL)
+    await db().query(GEO_INTEL_SEED_SQL)
     expect(await prompts()).toHaveLength(25)
-    const { rows } = await db().query(`SELECT COUNT(*)::int AS n FROM geo.competitors`)
-    expect(rows[0].n).toBe(10)
+    /* Sprint 1's 10 researched names, plus stage 3's December candidates (34, of which 4 were already listed). */
+    const { rows } = await db().query(`SELECT COUNT(*) FILTER (WHERE origin = 'seed')::int AS seed, COUNT(*)::int AS n FROM geo.competitors`)
+    expect(rows[0]).toEqual({ seed: 10, n: 40 })
   })
 
   it("gives CrossFriend nothing", async () => {

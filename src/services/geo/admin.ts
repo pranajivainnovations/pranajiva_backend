@@ -57,11 +57,15 @@ export async function reviewBrand(siteId: string, requestId: string, value: unkn
 
 /** Save a site's GEO settings into its existing SEO settings record (settings.geo). */
 export async function saveGeoSettings(siteId: string, input: unknown): Promise<void> {
-  const { rows } = await seoDb().query(`SELECT settings->'geo'->'unrelatedEntities' AS u FROM seo.sites WHERE id = $1`, [siteId])
+  const { rows } = await seoDb().query(`SELECT settings->'geo'->'unrelatedEntities' AS u, settings->'geo'->'aiExtraction' AS ai FROM seo.sites WHERE id = $1`, [siteId])
   if (!rows[0]) throw new GeoError("That site was not found.")
-  /* The settings form does not edit the unrelated-entity list; keep it unless one is sent. */
+  /* The settings form edits neither the unrelated-entity list nor AI extraction; keep them unless sent. */
   const raw = (input && typeof input === "object" ? input : {}) as Record<string, unknown>
-  const geo = validateGeoSettings("unrelatedEntities" in raw ? raw : { ...raw, unrelatedEntities: rows[0].u ?? [] })
+  const geo = validateGeoSettings({
+    ...raw,
+    ...("unrelatedEntities" in raw ? {} : { unrelatedEntities: rows[0].u ?? [] }),
+    ...("aiExtraction" in raw ? {} : { aiExtraction: rows[0].ai ?? undefined }),
+  })
   await seoDb().query(`UPDATE seo.sites SET settings = jsonb_set(settings, '{geo}', $2::jsonb, true), updated_at = NOW() WHERE id = $1`, [
     siteId,
     JSON.stringify(geo),

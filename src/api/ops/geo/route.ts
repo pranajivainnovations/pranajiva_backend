@@ -7,6 +7,26 @@ import { deleteKey, keyEvents, keyStatus, saveKey } from "../../../services/geo/
 import { createRun, planRun } from "../../../services/geo/plan"
 import { addPrompt, addVersion, setPromptActive } from "../../../services/geo/questions"
 import { cancelRun, runGeo } from "../../../services/geo/runner"
+import { listExtractions, previewExtraction, runExtractions, saveAiSettings, startExtraction } from "../../../services/geo/intel/ai-extract"
+import {
+  analyse,
+  approveSnapshot,
+  claimsView,
+  competitorsView,
+  decideDiscovered,
+  decideOpportunity,
+  factsView,
+  generate,
+  importCatalogue,
+  opportunitiesView,
+  reviewClaim,
+  saveCompetitor,
+  saveFact,
+  scopeRuns,
+  setCompetitorStatus,
+  setSourceLabel,
+  sourcesView,
+} from "../../../services/geo/intel/service"
 import { GeoError } from "../../../services/geo/types"
 import { isMissingSchema } from "../../../services/seo/db"
 
@@ -36,6 +56,32 @@ import { isMissingSchema } from "../../../services/seo/db"
  *   capture_attach  { siteId, requestId, key, contentType, bytes, sha256 }   record a screenshot OPS stored privately
  *   capture_void    { siteId, requestId, reason }                    void a mistaken capture (kept, recorded)
  *   capture_close   { siteId, runId }
+ *
+ *   Stage 3 — intelligence on stored answers (rule-based; nothing is sent to a provider, nothing published):
+ *   intel_scope     { siteId }                                       the baseline runs (largest run per engine / app)
+ *   intel_analyse   { siteId, runIds? }                              analyse stored answers (idempotent per run, roster, snapshot)
+ *   competitors     { siteId, runId? }                               roster, candidates, discovered names, share of voice
+ *   competitor_save { siteId, id?, name, category?, domains?, aliases?, evidence? }
+ *   competitor_status { siteId, competitorId, status, note }         to_verify | active (approval) | inactive | rejected
+ *   discovered      { siteId, name, decision: candidate|reject, category?, note? }
+ *   sources         { siteId, runId? }                               cited websites and pages, cited vs retrieved-only
+ *   source_label    { siteId, host, label, note? }
+ *   facts           { siteId }                                       facts, snapshots
+ *   fact_save       { siteId, key, type, label, value, status, scope?, keywords?, sourceUrl?, sourceNote?, asOf? }
+ *   facts_import    { siteId }                                       products, prices, shipping from the site's own feed
+ *   snapshot_approve { siteId, note? }                               freeze the facts (claims are judged against it)
+ *   claims          { siteId, runId? }                               statements about the brand, with verdicts
+ *   claim_review    { siteId, claimId, verdict, rationale, evidenceUrl? }
+ *   opps_generate   { siteId }                                       recommended tasks from the latest analyses
+ *   opps            { siteId }
+ *   opp_decide      { siteId, opportunityId, status, note? }
+ *
+ *   Optional paid AI extraction (off by default; its own caps, counted inside the monthly cap):
+ *   ai_settings     { siteId, enabled, model, monthlyCapUsd, runCapUsd, maxOutputTokens }
+ *   ai_preview      { siteId, runId }                                maximum cost and blockers; sends nothing
+ *   ai_start        { siteId, runId, clientToken, confirmedMaxCost } reserve and queue (a person's approval)
+ *   ai_list         { siteId }
+ *
  *   key_status      {}                                               per provider: server key, OPS key or none (last 4 only),
  *                                                                    plus who saved / replaced / removed keys and when
  *   key_save        { provider, key }                                check (free calls only), store sealed, log who
@@ -153,6 +199,80 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
         return
       case "capture_close":
         res.json(await closeCapture(id("siteId", "siteId"), id("runId", "The capture session")))
+        return
+      case "intel_scope":
+        res.json({ runs: await scopeRuns(id("siteId", "siteId")) })
+        return
+      case "intel_analyse": {
+        const runIds = list(body.runIds)
+        if (runIds?.some((r) => !UUID.test(r))) throw new GeoError("A run ID is not valid.")
+        res.json(await analyse(id("siteId", "siteId"), runIds, opsUserId))
+        return
+      }
+      case "competitors":
+        res.json(await competitorsView(id("siteId", "siteId"), body.runId ? id("runId", "The run") : null))
+        return
+      case "competitor_save":
+        if (body.id && !UUID.test(String(body.id))) throw new GeoError("The competitor is not valid.")
+        res.json(await saveCompetitor(id("siteId", "siteId"), body, opsUserId))
+        return
+      case "competitor_status":
+        await setCompetitorStatus(id("siteId", "siteId"), id("competitorId", "The competitor"), body.status, body.note, opsUserId)
+        res.json({ ok: true })
+        return
+      case "discovered":
+        res.json(await decideDiscovered(id("siteId", "siteId"), body, opsUserId))
+        return
+      case "sources":
+        res.json(await sourcesView(id("siteId", "siteId"), body.runId ? id("runId", "The run") : null))
+        return
+      case "source_label":
+        await setSourceLabel(id("siteId", "siteId"), body.host, body.label, body.note, opsUserId)
+        res.json({ ok: true })
+        return
+      case "facts":
+        res.json(await factsView(id("siteId", "siteId")))
+        return
+      case "fact_save":
+        res.json(await saveFact(id("siteId", "siteId"), body, opsUserId))
+        return
+      case "facts_import":
+        res.json(await importCatalogue(id("siteId", "siteId"), opsUserId))
+        return
+      case "snapshot_approve":
+        res.json(await approveSnapshot(id("siteId", "siteId"), body.note, opsUserId))
+        return
+      case "claims":
+        res.json(await claimsView(id("siteId", "siteId"), body.runId ? id("runId", "The run") : null))
+        return
+      case "claim_review":
+        await reviewClaim(id("siteId", "siteId"), id("claimId", "The claim"), body, opsUserId)
+        res.json({ ok: true })
+        return
+      case "opps_generate":
+        res.json(await generate(id("siteId", "siteId"), opsUserId))
+        return
+      case "opps":
+        res.json(await opportunitiesView(id("siteId", "siteId")))
+        return
+      case "opp_decide":
+        await decideOpportunity(id("siteId", "siteId"), id("opportunityId", "The task"), body.status, body.note, opsUserId)
+        res.json({ ok: true })
+        return
+      case "ai_settings":
+        res.json(await saveAiSettings(id("siteId", "siteId"), body, opsUserId))
+        return
+      case "ai_preview":
+        res.json(await previewExtraction(id("siteId", "siteId"), id("runId", "The run")))
+        return
+      case "ai_start": {
+        const out = await startExtraction(id("siteId", "siteId"), id("runId", "The run"), String(body.clientToken ?? ""), Number(body.confirmedMaxCost), opsUserId)
+        void runExtractions().catch((e) => console.error(`[ops/geo] extractor: ${e instanceof Error ? e.message : e}`))
+        res.json(out)
+        return
+      }
+      case "ai_list":
+        res.json({ extractions: await listExtractions(id("siteId", "siteId")) })
         return
       case "key_status":
         res.json({ keys: await keyStatus(), events: await keyEvents() })

@@ -20,6 +20,7 @@ import { GEO_KEYS_SQL } from "../../migrations/1730100000000-GeoProviderKeys"
 import { GEO_ENTITY_SQL } from "../../migrations/1730200000000-GeoEntitySearch"
 import { GEO_CAPTURE_SQL } from "../../migrations/1730300000000-GeoAppCapture"
 import { GEO_MEASURE_SQL } from "../../migrations/1730400000000-GeoMeasurement"
+import { GEO_INTEL_SEED_SQL, GEO_INTEL_SQL } from "../../migrations/1730500000000-GeoIntelligence"
 import { SEO_MONITOR_SQL } from "../../migrations/1729700000000-SeoMonitor"
 import { seoDb } from "../seo/db"
 import { resetFake } from "./providers/fake"
@@ -46,17 +47,21 @@ export async function rebuild(): Promise<void> {
   await db().query(GEO_ENTITY_SQL)
   await db().query(GEO_CAPTURE_SQL)
   await db().query(GEO_MEASURE_SQL)
+  await db().query(GEO_INTEL_SQL)
+  await db().query(GEO_INTEL_SEED_SQL)
 }
 
 /** Between tests: empty the measurements, keep the seeded questions as they were. */
 export async function reset(geo: Record<string, unknown> = {}): Promise<void> {
   await db().query(
-    `TRUNCATE geo.reconciliations, geo.cost_revisions, geo.entity_verdicts, geo.attachments, geo.corrections, geo.citations, geo.requests, geo.runs,
+    `TRUNCATE geo.extraction_items, geo.extractions, geo.review_log, geo.opportunities, geo.source_labels, geo.claim_reviews, geo.claims, geo.mentions, geo.analyses, geo.fact_snapshots, geo.facts, geo.rosters,
+              geo.reconciliations, geo.cost_revisions, geo.entity_verdicts, geo.attachments, geo.corrections, geo.citations, geo.requests, geo.runs,
               geo.prompt_versions, geo.prompts, geo.competitors, geo.provider_keys, geo.provider_key_events`
   )
   await db().query(`UPDATE seo.sites SET settings = settings - 'geo'`)
   await db().query(GEO_SEED_SQL)
   await db().query(GEO_MEASURE_SQL)
+  await db().query(GEO_INTEL_SEED_SQL)
   await setGeo(geo)
   resetFake()
   setProviderForTests("openai", null)

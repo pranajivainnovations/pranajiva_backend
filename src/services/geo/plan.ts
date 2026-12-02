@@ -25,8 +25,8 @@ import { GeoError, HELD_STATES, type PromptSnapshot, type ProviderId, type RunCo
 
 type Q = { query: (text: string, params?: unknown[]) => Promise<{ rows: any[]; rowCount: number | null }> }
 
-const LOCK_SQL = `SELECT pg_advisory_xact_lock(hashtext('geo-budget:' || $1::text))`
-const MONTH_SQL = `(date_trunc('month', NOW() AT TIME ZONE 'Asia/Kolkata'))::date`
+export const LOCK_SQL = `SELECT pg_advisory_xact_lock(hashtext('geo-budget:' || $1::text))`
+export const MONTH_SQL = `(date_trunc('month', NOW() AT TIME ZONE 'Asia/Kolkata'))::date`
 export const HELD_SQL = `CASE WHEN r.state IN (${HELD_STATES.map((s) => `'${s}'`).join(", ")}) THEN r.reserved_cost ELSE COALESCE(r.actual_cost, r.reserved_cost) END`
 
 export interface PlanInput {
@@ -73,14 +73,31 @@ async function siteSettings(db: Q, siteId: string): Promise<GeoSettings> {
   return readGeoSettings(rows[0].settings?.geo)
 }
 
-export async function monthHeld(db: Q, siteId: string): Promise<{ month: string; held: number }> {
+/** What the AI extractor holds this month: reservations still open, else what each answer cost. */
+export const EXTRACTION_HELD_SQL = `COALESCE((SELECT SUM(CASE WHEN i.state IN ('queued', 'running', 'uncertain') THEN i.reserved_cost ELSE COALESCE(i.actual_cost, 0) END)
+   FROM geo.extraction_items i JOIN geo.extractions x ON x.id = i.extraction_id AND x.site_id = i.site_id
+  WHERE i.site_id = $1 AND x.budget_month = ${MONTH_SQL}), 0)`
+
+/**
+ * Everything GEO holds this month for a site: benchmark requests and AI extraction together, so the
+ * monthly cap covers both. `extraction` is the extractor's part (its own cap is checked against it).
+ */
+export async function monthHeld(db: Q, siteId: string): Promise<{ month: string; held: number; extraction: number }> {
+  let extraction = 0
+  try {
+    const { rows } = await db.query(`SELECT ${EXTRACTION_HELD_SQL}::float AS x`, [siteId])
+    extraction = round6(rows[0].x)
+  } catch (e: any) {
+    /* Before the stage 3 migration the table does not exist; nothing can be held there. */
+    if (e?.code !== "42P01") throw e
+  }
   const { rows } = await db.query(
     `SELECT ${MONTH_SQL}::text AS month,
             COALESCE((SELECT SUM(${HELD_SQL}) FROM geo.requests r JOIN geo.runs u ON u.id = r.run_id AND u.site_id = r.site_id
                        WHERE r.site_id = $1 AND u.budget_month = ${MONTH_SQL}), 0)::float AS held`,
     [siteId]
   )
-  return { month: rows[0].month, held: round6(rows[0].held) }
+  return { month: rows[0].month, held: round6(rows[0].held + extraction), extraction }
 }
 
 async function freshPrompts(db: Q, siteId: string, keys: string[] | null, repeats: number | null, siteRepeats: number) {

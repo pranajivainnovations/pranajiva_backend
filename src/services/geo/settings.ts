@@ -36,7 +36,26 @@ export interface GeoSettings {
    * key, price and fixtures are in place — having a key is not approval.
    */
   approvedProviders: ProviderId[]
+  /** Optional paid extraction of mentions and claims from stored answers. Off unless the owner turns it on. */
+  aiExtraction: AiExtractionSettings
 }
+
+/**
+ * The optional AI extractor (services/geo/intel/ai-extract.ts). Off by default. It has its own caps
+ * — a month and a single extraction — and everything it reserves also counts inside the site's GEO
+ * monthly cap, alongside benchmark runs. Its price is the same "provider:model" price the
+ * benchmark uses (the extractor never searches, so only input and output are charged).
+ */
+export interface AiExtractionSettings {
+  enabled: boolean
+  provider: "openai"
+  model: string
+  monthlyCapUsd: number
+  runCapUsd: number
+  maxOutputTokens: number
+}
+
+export const AI_EXTRACTION_DEFAULTS: AiExtractionSettings = { enabled: false, provider: "openai", model: "gpt-4.1-mini", monthlyCapUsd: 0.5, runCapUsd: 0.25, maxOutputTokens: 700 }
 
 export type SearchMode = "required" | "auto"
 
@@ -69,6 +88,7 @@ const DEFAULTS: GeoSettings = {
   searchMode: "required",
   unrelatedEntities: [],
   approvedProviders: ["openai"],
+  aiExtraction: AI_EXTRACTION_DEFAULTS,
 }
 
 const num = (v: unknown, d: number) => (typeof v === "number" && Number.isFinite(v) ? v : d)
@@ -124,6 +144,20 @@ export function readGeoSettings(raw: unknown): GeoSettings {
     approvedProviders: Array.isArray(r.approvedProviders)
       ? [...new Set((r.approvedProviders as unknown[]).map(String).filter((p): p is ProviderId => PROVIDERS.includes(p as ProviderId)))]
       : DEFAULTS.approvedProviders,
+    aiExtraction: readAiExtraction(r.aiExtraction),
+  }
+}
+
+export function readAiExtraction(raw: unknown): AiExtractionSettings {
+  const a = (raw && typeof raw === "object" ? raw : {}) as Record<string, any>
+  const d = AI_EXTRACTION_DEFAULTS
+  return {
+    enabled: a.enabled === true,
+    provider: "openai",
+    model: typeof a.model === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{1,63}$/.test(a.model.trim()) ? a.model.trim() : d.model,
+    monthlyCapUsd: num(a.monthlyCapUsd, d.monthlyCapUsd),
+    runCapUsd: num(a.runCapUsd, d.runCapUsd),
+    maxOutputTokens: Math.round(num(a.maxOutputTokens, d.maxOutputTokens)),
   }
 }
 
@@ -159,6 +193,10 @@ export function validateGeoSettings(input: unknown): GeoSettings {
   if (s.timeoutMs < 10000 || s.timeoutMs > 300000) throw new GeoError("The timeout must be 10–300 seconds.")
   if (!s.brandDomains.length || s.brandDomains.some((d) => !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(d))) throw new GeoError("Add the site's own domain(s), e.g. pranajiva.in.")
   if (!s.brandAliases.length) throw new GeoError("Add at least one brand name to look for.")
+  const ai = s.aiExtraction
+  if (ai.enabled && !(ai.monthlyCapUsd >= 0 && ai.monthlyCapUsd <= s.monthlyCapUsd)) throw new GeoError("The AI extraction monthly cap must be between $0 and the GEO monthly cap.")
+  if (ai.enabled && !(ai.runCapUsd >= 0 && ai.runCapUsd <= ai.monthlyCapUsd)) throw new GeoError("The AI extraction per-run cap must be between $0 and its monthly cap.")
+  if (ai.maxOutputTokens < 200 || ai.maxOutputTokens > 4000) throw new GeoError("AI extraction output must be 200–4,000 tokens.")
   for (const [k, p] of Object.entries(s.prices)) if (!priceOk(p)) throw new GeoError(`The price for ${k} is incomplete (input, output, per search call and the date it was checked).`)
   return s
 }
