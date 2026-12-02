@@ -26,6 +26,9 @@ import { GeoError, type ProviderResult, type RunConfig } from "./types"
  *   cancel     stops everything not yet sent; what was answered stays
  */
 
+/** Version of the search-query reading in providers/*.ts (3C). */
+export const QUERIES_PARSER_VERSION = "queries-v1"
+
 const BACKOFF_MS = 30_000
 
 async function exclusive<T>(fn: () => Promise<T>): Promise<T | null> {
@@ -125,6 +128,14 @@ async function saveAnswer(req: { id: string; site_id: string; attempts: number; 
         `INSERT INTO geo.citations (request_id, site_id, kind, raw_url, url, host, title, start_index, end_index, owned)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
         [req.id, req.site_id, c.kind, c.rawUrl, c.url, c.host.slice(0, 255), c.title, c.start, c.end, c.owned]
+      )
+    /* What the engine says it searched for — exactly as reported, never guessed. */
+    await client.query(`UPDATE geo.requests SET queries_reported = $2 WHERE id = $1`, [req.id, res.searchQueries !== undefined])
+    for (const [i, q] of (res.searchQueries ?? []).entries())
+      await client.query(
+        `INSERT INTO geo.search_queries (site_id, request_id, provider, model, position, query, source_field, provenance, parser_version)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'observed', $8) ON CONFLICT (request_id, position) DO NOTHING`,
+        [req.site_id, req.id, config.provider, res.actualModel?.slice(0, 80) ?? config.model, i + 1, q.query, q.field, QUERIES_PARSER_VERSION]
       )
     if (res.answer) await recordVerdict(client, req.id, req.site_id, verdict)
     if (charged) await recordCosts(client, req.id, req.site_id, charged, config.price)

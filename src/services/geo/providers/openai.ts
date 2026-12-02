@@ -81,6 +81,21 @@ export function parseOpenAiResponse(json: any): ProviderResult {
       ? { inputTokens: u.input_tokens, outputTokens: u.output_tokens, searchCalls: searches.length }
       : null
   const status = refused && !answer ? "refused" : json?.status === "incomplete" ? "partial" : "succeeded"
+  /* What it searched for, as reported: action.queries (current), else action.query (deprecated). The
+     docs say this is usually, not always, filled — so a search with neither field is "not reported". */
+  const searchQueries: Array<{ query: string; field: string }> = []
+  let reported = searches.length === 0
+  for (const s of searches) {
+    const a = s?.action
+    if (a?.type && a.type !== "search") continue
+    if (Array.isArray(a?.queries)) {
+      reported = true
+      for (const q of a.queries) if (typeof q === "string" && q.trim()) searchQueries.push({ query: q.trim().slice(0, 500), field: "web_search_call.action.queries" })
+    } else if (typeof a?.query === "string") {
+      reported = true
+      if (a.query.trim()) searchQueries.push({ query: a.query.trim().slice(0, 500), field: "web_search_call.action.query" })
+    }
+  }
   return {
     ok: true,
     status,
@@ -91,6 +106,7 @@ export function parseOpenAiResponse(json: any): ProviderResult {
     evidence,
     usage,
     note: json?.status === "incomplete" ? `Incomplete: ${json?.incomplete_details?.reason ?? "unknown"}` : undefined,
+    searchQueries: reported || searchQueries.length ? searchQueries : undefined,
   }
 }
 

@@ -92,3 +92,11 @@ export const localDateKey = (at: Date, timezone: string) => {
   const p = localParts(at, timezone)
   return keyOf(p.y, p.m, p.d)
 }
+
+/** The Monday that starts the week of a window key (YYYY-MM-DD), so observations are counted per week. */
+export const weekOf = (key: string) => {
+  const d = new Date(`${key}T00:00:00Z`)
+  if (isNaN(d.getTime())) return key
+  d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7))
+  return d.toISOString().slice(0, 10)
+}

@@ -110,6 +110,11 @@ export type ProviderResult =
       /** null: no usage reported — the reservation is kept as the cost. */
       usage: Usage | null
       note?: string
+      /**
+       * The search queries the provider itself reports it ran (never inferred from citations).
+       * undefined: the provider has no such field for this answer — shown as N/A, not as zero.
+       */
+      searchQueries?: Array<{ query: string; field: string }>
     }
   | {
       ok: false

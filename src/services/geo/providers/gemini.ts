@@ -174,6 +174,8 @@ export function parseGeminiResponse(json: any): ProviderResult {
     evidence,
     usage: tokens ? { ...tokens, searchCalls: queries.length, searchCallsReported: false } : null,
     note: reason && reason !== "STOP" ? `Finished: ${reason}` : undefined,
+    /* groundingMetadata.webSearchQueries as reported (empty strings dropped); absent = not reported. */
+    searchQueries: Array.isArray(gm?.webSearchQueries) ? queries.map((q) => ({ query: q.trim().slice(0, 500), field: "groundingMetadata.webSearchQueries" })) : undefined,
   }
 }
 

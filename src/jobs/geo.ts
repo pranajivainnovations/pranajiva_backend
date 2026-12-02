@@ -1,6 +1,7 @@
 import type { ScheduledJobArgs, ScheduledJobConfig } from "@medusajs/medusa"
 
 import { runExtractions } from "../services/geo/intel/ai-extract"
+import { autoAnalyse } from "../services/geo/intel/auto"
 import { runGeo } from "../services/geo/runner"
 import { dispatchDue } from "../services/geo/schedule/service"
 import { isMissingSchema } from "../services/seo/db"
@@ -24,6 +25,12 @@ export default async function geoRunner({ container }: ScheduledJobArgs): Promis
     /* Optional AI extraction: only extractions a person approved are queued; nothing else is sent. */
     const x = await runExtractions()
     if (x.sent) logger.info(`[geo] ${x.sent} answer(s) sent for AI extraction`)
+    /* Free rule-based analysis of observations that have just settled (no provider is called). */
+    const auto = await autoAnalyse().catch((e) => {
+      if (!isMissingSchema(e)) logger.error(`[geo] auto-analysis: ${e instanceof Error ? e.message : e}`)
+      return []
+    })
+    for (const e of auto) (e.outcome === "failed" ? logger.error : logger.info).call(logger, `[geo] auto-analysis ${e.outcome}: ${e.detail}`)
   } catch (error) {
     if (!isMissingSchema(error)) logger.error(`[geo] ${error instanceof Error ? error.message : error}`)
   }

@@ -19,6 +19,7 @@ import {
   generate,
   importCatalogue,
   opportunitiesView,
+  opportunityHistory,
   reviewClaim,
   saveCompetitor,
   saveFact,
@@ -78,6 +79,7 @@ import { isMissingSchema } from "../../../services/seo/db"
  *   opps_generate   { siteId }                                       recommended tasks from the latest analyses
  *   opps            { siteId }
  *   opp_decide      { siteId, opportunityId, status, note? }
+ *   opp_history     { siteId, opportunityId }                        each week's evidence for one task
  *
  *   Optional paid AI extraction (off by default; its own caps, counted inside the monthly cap):
  *   ai_settings     { siteId, enabled, model, monthlyCapUsd, runCapUsd, maxOutputTokens }
@@ -261,6 +263,9 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
         return
       case "opps":
         res.json(await opportunitiesView(id("siteId", "siteId")))
+        return
+      case "opp_history":
+        res.json({ history: await opportunityHistory(id("siteId", "siteId"), id("opportunityId", "The task")) })
         return
       case "opp_decide":
         await decideOpportunity(id("siteId", "siteId"), id("opportunityId", "The task"), body.status, body.note, opsUserId)

@@ -1,11 +1,11 @@
 import { createHash } from "crypto"
 
 import { seoDb } from "../seo/db"
-import { EFFECTIVE_ENTITY_SQL, runCosts } from "./admin"
-import { EFFECTIVE_MARKET_SQL } from "./capture"
+import { runCosts } from "./admin"
 import { EXTRACTOR_VERSION } from "./intel/entities"
 import { GENERATOR_VERSION } from "./intel/opportunities"
-import { computeMetrics, isMismatch, isUsable, METRICS_VERSION, rate, type MetricRow, type Metrics, type Rate } from "./metrics"
+import { computeMetrics, isMismatch, isUsable, METRICS_VERSION, rate, type Metrics, type Rate } from "./metrics"
+import { resolvedSlots, type SlotRow } from "./observations"
 import { localDateKey } from "./schedule/window"
 import { GeoError, type RunConfig } from "./types"
 
@@ -116,87 +116,7 @@ export function cohortBreak(prev: CohortKey | null, cur: CohortKey): string[] {
   return (Object.keys(LABELS) as Array<keyof CohortKey>).filter((k) => prev[k] !== cur[k]).map((k) => `${LABELS[k]}: ${prev[k]} → ${cur[k]}`)
 }
 
-interface SlotRow extends MetricRow {
-  id: string
-  runId: string
-  retryOf: string | null
-  finishedAt: string | null
-}
-
-/** A run and every retry run descended from it. */
-async function family(siteId: string, runId: string): Promise<string[]> {
-  const { rows } = await seoDb().query(
-    `WITH RECURSIVE f AS (SELECT id FROM geo.runs WHERE id = $1 AND site_id = $2
-                         UNION SELECT u.id FROM geo.runs u JOIN f ON u.retry_of = f.id WHERE u.site_id = $2)
-     SELECT id FROM f`,
-    [runId, siteId]
-  )
-  return rows.map((r) => r.id)
-}
-
-/**
- * One row per planned slot: the latest usable answer among the original request and its retries,
- * else the latest attempt (so the gap is reported with its real state).
- */
-export async function resolvedSlots(siteId: string, runId: string): Promise<{ rows: SlotRow[]; retryRunIds: string[]; fromRetry: number }> {
-  const runs = await family(siteId, runId)
-  const { rows: base } = await seoDb().query(`SELECT config FROM geo.runs WHERE id = $1 AND site_id = $2`, [runId, siteId])
-  if (!base[0]) throw new GeoError("That run was not found.")
-  const required = (base[0].config as RunConfig).searchMode === "required"
-  const { rows } = await seoDb().query(
-    `SELECT r.id, r.run_id, r.retry_of, r.finished_at, r.state, r.provider, r.model, r.mode, v.branded, p.category, COALESCE(LENGTH(r.answer), 0) > 0 AS has_answer,
-            r.brand_mentioned, r.citations_supported, r.search_observed, ${EFFECTIVE_ENTITY_SQL} AS brand_entity,
-            CASE WHEN r.mode = 'app' THEN ${EFFECTIVE_MARKET_SQL} END AS market,
-            EXISTS (SELECT 1 FROM geo.citations c WHERE c.request_id = r.id AND c.site_id = r.site_id AND c.kind = 'inline' AND c.owned) AS cites_own
-       FROM geo.requests r
-       JOIN geo.prompt_versions v ON v.id = r.prompt_version_id AND v.site_id = r.site_id
-       JOIN geo.prompts p ON p.id = v.prompt_id AND p.site_id = v.site_id
-      WHERE r.site_id = $1 AND r.run_id = ANY($2)`,
-    [siteId, runs]
-  )
-  const all: SlotRow[] = rows.map((r) => ({
-    id: r.id,
-    runId: r.run_id,
-    retryOf: r.retry_of,
-    finishedAt: r.finished_at ? new Date(r.finished_at).toISOString() : null,
-    state: r.state,
-    provider: r.provider,
-    model: r.model,
-    mode: r.mode,
-    branded: r.branded,
-    category: r.category,
-    hasAnswer: r.has_answer,
-    brandMentioned: r.brand_mentioned,
-    brandEntity: r.brand_entity,
-    searchObserved: r.search_observed,
-    citationsSupported: r.citations_supported,
-    citesOwn: r.cites_own,
-    searchRequired: required,
-    market: r.market,
-  }))
-  const byId = new Map(all.map((r) => [r.id, r]))
-  const rootOf = (r: SlotRow): string => {
-    let cur = r
-    const seen = new Set<string>()
-    while (cur.retryOf && byId.has(cur.retryOf) && !seen.has(cur.id)) {
-      seen.add(cur.id)
-      cur = byId.get(cur.retryOf)!
-    }
-    return cur.id
-  }
-  const groups = new Map<string, SlotRow[]>()
-  for (const r of all) groups.set(rootOf(r), [...(groups.get(rootOf(r)) ?? []), r])
-  const latest = (list: SlotRow[]) => [...list].sort((a, b) => (b.finishedAt ?? "").localeCompare(a.finishedAt ?? ""))[0]
-  const out: SlotRow[] = []
-  let fromRetry = 0
-  for (const [root, list] of groups) {
-    if (byId.get(root)!.runId !== runId) continue
-    const pick = latest(list.filter(isUsable)) ?? latest(list)
-    if (pick.id !== root) fromRetry++
-    out.push(pick)
-  }
-  return { rows: out, retryRunIds: runs.filter((r) => r !== runId), fromRetry }
-}
+export { resolvedSlots } from "./observations"
 
 async function intelFor(siteId: string, runIds: string[], slots: SlotRow[]): Promise<IntelFigures | null> {
   const { rows: analyses } = await seoDb().query(

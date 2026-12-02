@@ -4,6 +4,8 @@ import { seoDb } from "../../seo/db"
 import { fetchUrl } from "../../seo/fetch"
 import { parseFeed } from "../../seo/parse"
 import { EFFECTIVE_MARKET_SQL } from "../capture"
+import { resolvedSlots } from "../observations"
+import { localDateKey, weekOf } from "../schedule/window"
 import { unrelatedFor } from "../runner"
 import { normalizeDomain } from "../settings"
 import { GeoError, type RunConfig } from "../types"
@@ -39,6 +41,33 @@ export interface ScopeRun {
   at: string
   answers: number
   label: string
+  /** The week this observation measures (runs.observation_window; a capture: its local date). */
+  window: string
+  /** The run and its retry runs; their analyses together hold this observation's rows. */
+  runIds: string[]
+  /** The answer counted for each slot (observations.ts) — the only answers any view reads. */
+  requestIds: string[]
+  fromRetry: number
+}
+
+type RunRow = { id: string; trigger: string; provider: string; model: string | null; created_at: Date; observation_window: string | null }
+
+/** A run as one logical observation: its retries resolved into the slots they answer. */
+async function observed(siteId: string, r: RunRow): Promise<ScopeRun> {
+  const o = await resolvedSlots(siteId, r.id)
+  return {
+    runId: r.id,
+    provider: r.provider,
+    mode: r.trigger === "capture" ? "app" : "api",
+    model: r.trigger === "capture" ? null : r.model,
+    at: new Date(r.created_at).toISOString(),
+    answers: o.answerIds.length,
+    label: r.trigger === "capture" ? `${r.provider} app` : `${r.provider} API`,
+    window: r.observation_window ?? localDateKey(new Date(r.created_at), "Asia/Kolkata"),
+    runIds: o.runIds,
+    requestIds: o.answerIds,
+    fromRetry: o.fromRetry,
+  }
 }
 
 /**
@@ -50,8 +79,7 @@ export async function scopeRuns(siteId: string): Promise<ScopeRun[]> {
      latest finished baseline or weekly run, and per app the latest capture session. Smoke tests,
      explorations and retries are not in scope (a run can still be analysed by its id). */
   const { rows } = await seoDb().query(
-    `SELECT DISTINCT ON (u.config->>'provider', u.trigger = 'capture') u.id, u.trigger, u.config->>'provider' AS provider, u.config->>'model' AS model, u.created_at,
-            (SELECT COUNT(*) FROM geo.requests r WHERE r.run_id = u.id AND r.site_id = u.site_id AND COALESCE(LENGTH(r.answer), 0) > 0 AND r.state <> 'cancelled')::int AS answers
+    `SELECT DISTINCT ON (u.config->>'provider', u.trigger = 'capture') u.id, u.trigger, u.config->>'provider' AS provider, u.config->>'model' AS model, u.created_at, u.observation_window
        FROM geo.runs u
       WHERE u.site_id = $1
         AND ((u.purpose IN ('baseline', 'weekly') AND u.trigger <> 'capture' AND u.status IN ('completed', 'partial'))
@@ -59,17 +87,12 @@ export async function scopeRuns(siteId: string): Promise<ScopeRun[]> {
       ORDER BY u.config->>'provider', u.trigger = 'capture', u.created_at DESC`,
     [siteId]
   )
-  return rows
-    .filter((r) => r.answers > 0)
-    .map((r) => ({
-      runId: r.id,
-      provider: r.provider,
-      mode: r.trigger === "capture" ? "app" : "api",
-      model: r.trigger === "capture" ? null : r.model,
-      at: new Date(r.created_at).toISOString(),
-      answers: r.answers,
-      label: r.trigger === "capture" ? `${r.provider} app` : `${r.provider} API`,
-    }))
+  const out: ScopeRun[] = []
+  for (const r of rows) {
+    const o = await observed(siteId, r)
+    if (o.answers > 0) out.push(o)
+  }
+  return out
 }
 
 async function runsFor(siteId: string, runId: string | null): Promise<ScopeRun[]> {
@@ -78,14 +101,11 @@ async function runsFor(siteId: string, runId: string | null): Promise<ScopeRun[]
   const hit = all.find((r) => r.runId === runId)
   if (hit) return [hit]
   const { rows } = await seoDb().query(
-    `SELECT u.id, u.trigger, u.config->>'provider' AS provider, u.config->>'model' AS model, u.created_at,
-            (SELECT COUNT(*) FROM geo.requests r WHERE r.run_id = u.id AND COALESCE(LENGTH(r.answer), 0) > 0 AND r.state <> 'cancelled')::int AS answers
-       FROM geo.runs u WHERE u.id = $1 AND u.site_id = $2`,
+    `SELECT u.id, u.trigger, u.config->>'provider' AS provider, u.config->>'model' AS model, u.created_at, u.observation_window FROM geo.runs u WHERE u.id = $1 AND u.site_id = $2`,
     [runId, siteId]
   )
   if (!rows[0]) throw new GeoError("That run was not found.")
-  const r = rows[0]
-  return [{ runId: r.id, provider: r.provider, mode: r.trigger === "capture" ? "app" : "api", model: r.trigger === "capture" ? null : r.model, at: new Date(r.created_at).toISOString(), answers: r.answers, label: r.trigger === "capture" ? `${r.provider} app` : `${r.provider} API` }]
+  return [await observed(siteId, rows[0])]
 }
 
 /* ── Roster ──────────────────────────────────────────────────────────────────────────────────── */
@@ -409,32 +429,71 @@ export async function analyseRun(siteId: string, runId: string, by: string): Pro
 export async function analyse(siteId: string, runIds: string[] | null, by: string) {
   const runs = runIds?.length ? (await Promise.all(runIds.map((id) => runsFor(siteId, id)))).flat() : await scopeRuns(siteId)
   if (!runs.length) throw new GeoError("There are no finished runs with answers to analyse.")
-  const results: Array<ScopeRun & { analysisId: string; created: boolean; counts: Record<string, number> }> = []
-  for (const run of runs) results.push({ ...run, ...(await analyseRun(siteId, run.runId, by)) })
+  const results: Array<ScopeRun & { analysisId: string; created: boolean; counts: Record<string, number>; retriesAnalysed: number }> = []
+  for (const run of runs) {
+    /* The observation's retry runs are analysed too: their answers count in the slots they fill. */
+    const main = await analyseRun(siteId, run.runId, by)
+    let created = main.created
+    for (const id of run.runIds.slice(1)) created = (await analyseRun(siteId, id, by)).created || created
+    results.push({ ...run, ...main, created, retriesAnalysed: run.runIds.length - 1 })
+  }
   return { results }
+}
+
+/** The stored answers counted for an observation, by request id. */
+async function answersIn(siteId: string, requestIds: string[]): Promise<AnswerRow[]> {
+  if (!requestIds.length) return []
+  const { rows } = await seoDb().query(
+    `SELECT r.id, r.answer, p.key AS prompt_key, p.category, v.branded, r.finished_at, r.observed_at,
+            (SELECT e.entity FROM geo.effective_entity e WHERE e.request_id = r.id) AS entity,
+            ARRAY(SELECT DISTINCT c.host FROM geo.citations c WHERE c.request_id = r.id AND c.site_id = r.site_id AND c.kind <> 'text_link') AS hosts
+       FROM geo.requests r
+       JOIN geo.prompt_versions v ON v.id = r.prompt_version_id AND v.site_id = r.site_id
+       JOIN geo.prompts p ON p.id = v.prompt_id AND p.site_id = v.site_id
+      WHERE r.id = ANY($1) AND r.site_id = $2
+      ORDER BY p.key, r.replicate`,
+    [requestIds, siteId]
+  )
+  return rows.map((r) => ({ id: r.id, answer: r.answer, promptKey: r.prompt_key, category: r.category, branded: r.branded, entity: r.entity, finishedAt: r.observed_at ?? r.finished_at, hosts: r.hosts ?? [] }))
 }
 
 /** The latest analysis of each run in scope. */
 async function latestAnalyses(siteId: string, runId: string | null) {
   const runs = await runsFor(siteId, runId)
   const out: Array<
-    ScopeRun & { analysisId: string | null; aiAnalysisId: string | null; rosterId: string | null; rosterVersion: number | null; factBasis: string | null; snapshotVersion: number | null; analysedAt: string | null }
+    ScopeRun & {
+      analysisId: string | null
+      aiAnalysisId: string | null
+      /** The latest rule-based analysis of every run in the observation (the run and its retries). */
+      analysisIds: string[]
+      aiAnalysisIds: string[]
+      rosterId: string | null
+      rosterVersion: number | null
+      factBasis: string | null
+      snapshotVersion: number | null
+      analysedAt: string | null
+    }
   > = []
   for (const run of runs) {
     /* The measurement is the latest rule-based analysis; an AI extraction only adds labelled proposals. */
-    const { rows } = await seoDb().query(
-      `SELECT a.id, a.roster_id, a.fact_basis, a.created_at, ro.version AS roster_version, fs.version AS snapshot_version
+    const { rows: fam } = await seoDb().query(
+      `SELECT DISTINCT ON (a.run_id) a.id, a.run_id, a.roster_id, a.fact_basis, a.created_at, ro.version AS roster_version, fs.version AS snapshot_version
          FROM geo.analyses a JOIN geo.rosters ro ON ro.id = a.roster_id LEFT JOIN geo.fact_snapshots fs ON fs.id = a.fact_snapshot_id
-        WHERE a.run_id = $1 AND a.site_id = $2 AND a.extractor_version = $3 ORDER BY a.created_at DESC, a.id DESC LIMIT 1`,
-      [run.runId, siteId, EXTRACTOR_VERSION]
+        WHERE a.run_id = ANY($1) AND a.site_id = $2 AND a.extractor_version = $3 ORDER BY a.run_id, a.created_at DESC, a.id DESC`,
+      [run.runIds, siteId, EXTRACTOR_VERSION]
     )
     const { rows: ai } = await seoDb().query(
-      `SELECT a.id FROM geo.analyses a WHERE a.run_id = $1 AND a.site_id = $2 AND a.extractor_version LIKE 'ai-%' ORDER BY a.created_at DESC, a.id DESC LIMIT 1`,
-      [run.runId, siteId]
+      `SELECT DISTINCT ON (a.run_id) a.id, a.run_id FROM geo.analyses a WHERE a.run_id = ANY($1) AND a.site_id = $2 AND a.extractor_version LIKE 'ai-%' ORDER BY a.run_id, a.created_at DESC, a.id DESC`,
+      [run.runIds, siteId]
     )
+    /* Analysed only when every run of the observation is: otherwise a retry's answers would be read without their rows. */
+    const complete = run.runIds.every((id) => fam.some((a) => a.run_id === id))
+    const rows = complete ? fam.filter((a) => a.run_id === run.runId) : []
     out.push({
-      aiAnalysisId: ai[0]?.id ?? null,
+      aiAnalysisId: ai.find((a) => a.run_id === run.runId)?.id ?? ai[0]?.id ?? null,
       ...run,
+      analysisIds: complete ? fam.map((a) => a.id) : [],
+      aiAnalysisIds: ai.map((a) => a.id),
       analysisId: rows[0]?.id ?? null,
       rosterId: rows[0]?.roster_id ?? null,
       rosterVersion: rows[0]?.roster_version ?? null,
@@ -468,9 +527,10 @@ export async function competitorsView(siteId: string, runId: string | null) {
   const list = await roster(siteId)
   const latest = await latestAnalyses(siteId, runId)
   const { rows: current } = await seoDb().query(`SELECT version FROM geo.rosters WHERE site_id = $1 ORDER BY version DESC LIMIT 1`, [siteId])
-  const ids = latest.flatMap((l) => [l.analysisId, l.aiAnalysisId]).filter(Boolean) as string[]
-  const aiIds = new Set(latest.map((l) => l.aiAnalysisId).filter(Boolean) as string[])
-  const { rows: ms } = ids.length
+  const ids = latest.flatMap((l) => [...l.analysisIds, ...l.aiAnalysisIds])
+  const aiIds = new Set(latest.flatMap((l) => l.aiAnalysisIds))
+  const counted = new Set(latest.flatMap((l) => l.requestIds))
+  const { rows: msAll } = ids.length
     ? await seoDb().query(
         `SELECT m.analysis_id, m.request_id, m.entity_type, m.competitor_id, m.name, m.kind, m.rank, m.quote, m.hosts, m.method, p.key AS prompt_key, p.category, v.branded,
                 (SELECT e.entity FROM geo.effective_entity e WHERE e.request_id = m.request_id) AS entity
@@ -482,7 +542,9 @@ export async function competitorsView(siteId: string, runId: string | null) {
         [ids, siteId]
       )
     : { rows: [] as any[] }
-  const runOf = new Map(latest.flatMap((l) => [l.analysisId, l.aiAnalysisId].filter(Boolean).map((id) => [id!, l] as const)))
+  /* Only the answer counted for each slot: a superseded attempt's rows are not read. */
+  const ms = msAll.filter((m) => counted.has(m.request_id))
+  const runOf = new Map(latest.flatMap((l) => [...l.analysisIds, ...l.aiAnalysisIds].map((id) => [id, l] as const)))
 
   /* Per competitor: answers mentioning and recommending, across the scope. */
   const stats = new Map<string, { mentioned: Set<string>; recommended: Set<string>; cited: Set<string>; engines: Set<string>; prompts: Set<string>; quotes: Array<{ requestId: string; quote: string; engine: string; promptKey: string }> }>()
@@ -526,8 +588,9 @@ export async function competitorsView(siteId: string, runId: string | null) {
     }
     const { rows: ro } = await seoDb().query(`SELECT entries FROM geo.rosters WHERE id = $1`, [l.rosterId])
     const active = (ro[0].entries as RosterEntry[]).filter((e) => e.status === "active")
-    const answers = await answersOf(siteId, l.runId)
-    const mine = ms.filter((m) => m.analysis_id === l.analysisId)
+    const answers = await answersIn(siteId, l.requestIds)
+    const own = new Set(l.analysisIds)
+    const mine = ms.filter((m) => own.has(m.analysis_id))
     const group = (label: string, key: string, pick: (a: AnswerRow) => boolean): ShareRow => {
       const set = answers.filter(pick)
       const ids = new Set(set.map((a) => a.id))
@@ -745,16 +808,17 @@ interface CitationJoin {
   branded: boolean
 }
 
-async function citationsIn(siteId: string, runIds: string[]): Promise<CitationJoin[]> {
-  if (!runIds.length) return []
+/** Citations of the counted answers only (ScopeRun.requestIds). */
+async function citationsIn(siteId: string, requestIds: string[]): Promise<CitationJoin[]> {
+  if (!requestIds.length) return []
   const { rows } = await seoDb().query(
     `SELECT c.request_id, r.run_id, c.kind, c.url, c.raw_url, c.host, c.title, c.owned, p.key AS prompt_key, p.category, v.branded
        FROM geo.citations c
        JOIN geo.requests r ON r.id = c.request_id AND r.site_id = c.site_id
        JOIN geo.prompt_versions v ON v.id = r.prompt_version_id AND v.site_id = r.site_id
        JOIN geo.prompts p ON p.id = v.prompt_id AND p.site_id = v.site_id
-      WHERE c.site_id = $1 AND r.run_id = ANY($2) AND r.state <> 'cancelled' AND COALESCE(LENGTH(r.answer), 0) > 0`,
-    [siteId, runIds]
+      WHERE c.site_id = $1 AND r.id = ANY($2)`,
+    [siteId, requestIds]
   )
   return rows
 }
@@ -792,8 +856,8 @@ const pageKey = (c: { url: string; host: string; title: string | null; raw_url: 
 
 export async function sourcesView(siteId: string, runId: string | null) {
   const runs = await runsFor(siteId, runId)
-  const cites = await citationsIn(siteId, runs.map((r) => r.runId))
-  const engineOf = new Map(runs.map((r) => [r.runId, r.label]))
+  const cites = await citationsIn(siteId, runs.flatMap((r) => r.requestIds))
+  const engineOf = new Map(runs.flatMap((r) => r.runIds.map((id) => [id, r.label] as const)))
   const { labelOf, competitorOf } = await labelsFor(siteId)
 
   const hosts = new Map<string, { host: string; cited: Set<string>; occurrences: number; retrieved: Set<string>; textLinks: Set<string>; engines: Set<string>; prompts: Set<string>; categories: Set<string>; pages: Map<string, { key: string; href: string | null; title: string | null; cited: Set<string>; retrieved: Set<string>; occurrences: number }>; answers: Map<string, { requestId: string; engine: string; promptKey: string; cited: boolean }> }>()
@@ -850,13 +914,9 @@ export async function sourcesView(siteId: string, runId: string | null) {
   const byLabel = new Map<string, Set<string>>()
   for (const c of cites) if (c.kind === "inline") byLabel.set(labelOf(c.host).label, (byLabel.get(labelOf(c.host).label) ?? new Set()).add(c.request_id))
   const citingAnswers = new Set(cites.filter((c) => c.kind === "inline").map((c) => c.request_id)).size
-  const { rows: answerCount } = await seoDb().query(
-    `SELECT COUNT(*)::int AS n FROM geo.requests WHERE site_id = $1 AND run_id = ANY($2) AND state <> 'cancelled' AND COALESCE(LENGTH(answer), 0) > 0`,
-    [siteId, runs.map((r) => r.runId)]
-  )
   return {
     runs,
-    answers: answerCount[0].n,
+    answers: runs.reduce((n, r) => n + r.requestIds.length, 0),
     citingAnswers,
     labels: [...byLabel.entries()].map(([label, s]) => ({ label, answers: s.size })).sort((a, b) => b.answers - a.answers),
     hosts: list,
@@ -885,10 +945,11 @@ export async function setSourceLabel(siteId: string, hostRaw: unknown, label: un
 
 export async function claimsView(siteId: string, runId: string | null) {
   const latest = await latestAnalyses(siteId, runId)
-  const ids = latest.flatMap((l) => [l.analysisId, l.aiAnalysisId]).filter(Boolean) as string[]
-  const aiIds = new Set(latest.map((l) => l.aiAnalysisId).filter(Boolean) as string[])
+  const ids = latest.flatMap((l) => [...l.analysisIds, ...l.aiAnalysisIds])
+  const aiIds = new Set(latest.flatMap((l) => l.aiAnalysisIds))
+  const counted = new Set(latest.flatMap((l) => l.requestIds))
   if (!ids.length) return { runs: latest, claims: [] }
-  const { rows } = await seoDb().query(
+  const { rows: all } = await seoDb().query(
     `SELECT c.*, p.key AS prompt_key, r.run_id, r.provider, r.mode,
             rv.verdict AS review_verdict, rv.rationale AS review_rationale, rv.evidence_url AS review_url, rv.actor AS reviewed_by, rv.at AS reviewed_at
        FROM geo.claims c
@@ -901,7 +962,8 @@ export async function claimsView(siteId: string, runId: string | null) {
   )
   const sev = { high: 0, medium: 1, low: 2 } as Record<string, number>
   const ver = { conflict: 0, needs_review: 1, consistent: 2, not_a_claim: 3 } as Record<string, number>
-  const runOf = new Map(latest.flatMap((l) => [l.analysisId, l.aiAnalysisId].filter(Boolean).map((id) => [id!, l] as const)))
+  const rows = all.filter((c) => counted.has(c.request_id))
+  const runOf = new Map(latest.flatMap((l) => [...l.analysisIds, ...l.aiAnalysisIds].map((id) => [id, l] as const)))
   /* An AI-proposed claim whose exact quote the rules already hold adds nothing; only new ones are shown. */
   const ruleQuotes = new Set(rows.filter((c) => !aiIds.has(c.analysis_id)).map((c) => `${c.request_id}|${c.quote}`))
   const rowsShown = rows.filter((c) => !aiIds.has(c.analysis_id) || !ruleQuotes.has(`${c.request_id}|${c.quote}`))
@@ -960,8 +1022,9 @@ export async function generate(siteId: string, by: string) {
   const latest = await latestAnalyses(siteId, null)
   if (!latest.length) throw new GeoError("There are no runs with answers yet.")
   if (latest.some((l) => !l.analysisId)) throw new GeoError("Analyse the stored answers first (Competitors → Analyse stored answers).")
-  const runIds = latest.map((l) => l.runId)
-  const engineOf = new Map(latest.map((l) => [l.runId, l]))
+  const requestIds = latest.flatMap((l) => l.requestIds)
+  /* Every run of an observation (its retries too) maps to that observation: engine, cohort and week. */
+  const engineOf = new Map(latest.flatMap((l) => l.runIds.map((id) => [id, l] as const)))
   const cohortOf = (runId: string): Cohort => (engineOf.get(runId)?.mode === "app" ? "app" : "api")
   const { rows: ans } = await seoDb().query(
     `SELECT r.id, r.run_id, r.provider, r.mode, r.answer, r.sources_status, p.key AS prompt_key, v.text AS prompt_text, p.category, v.branded,
@@ -971,17 +1034,17 @@ export async function generate(siteId: string, by: string) {
        FROM geo.requests r
        JOIN geo.prompt_versions v ON v.id = r.prompt_version_id AND v.site_id = r.site_id
        JOIN geo.prompts p ON p.id = v.prompt_id AND p.site_id = v.site_id
-      WHERE r.site_id = $1 AND r.run_id = ANY($2) AND r.state <> 'cancelled' AND COALESCE(LENGTH(r.answer), 0) > 0`,
-    [siteId, runIds]
+      WHERE r.site_id = $1 AND r.id = ANY($2)`,
+    [siteId, requestIds]
   )
   const { labelOf, brandOf } = await labelsFor(siteId)
-  const cites: OppCitation[] = (await citationsIn(siteId, runIds)).map((c) => {
+  const cites: OppCitation[] = (await citationsIn(siteId, requestIds)).map((c) => {
     const label = labelOf(c.host).label
     return { requestId: c.request_id, host: c.host, url: c.url, kind: c.kind, title: c.title, label, brand: label === "competitor" ? brandOf(c.host) : null }
   })
   const { rows: mentions } = await seoDb().query(
-    `SELECT request_id, name, kind, entity_type FROM geo.mentions WHERE site_id = $1 AND analysis_id = ANY($2)`,
-    [siteId, latest.map((l) => l.analysisId)]
+    `SELECT request_id, name, kind, entity_type FROM geo.mentions WHERE site_id = $1 AND analysis_id = ANY($2) AND request_id = ANY($3)`,
+    [siteId, latest.flatMap((l) => l.analysisIds), requestIds]
   )
   const claims = (await claimsView(siteId, null)).claims.filter((c) => c.verdict !== "consistent" && c.verdict !== "not_a_claim")
   const { rows: pages } = await seoDb().query(`SELECT url, status, title, description, robots, in_sitemap, words FROM seo.pages WHERE site_id = $1`, [siteId])
@@ -1032,13 +1095,25 @@ export async function generate(siteId: string, by: string) {
     await log(siteId, "opportunity", p.id, "superseded", p, { generatorVersion: GENERATOR_VERSION }, null, by)
     superseded++
   }
+  /* Which week each task was seen in: the newest observation its evidence answers come from (a
+     task resting only on an older engine's answers is not counted as seen again this week). */
+  const scopeWindow = latest.map((l) => l.window).sort().pop()!
+  const windowOf = (o: (typeof opps)[number]) =>
+    o.evidence.answers.map((a) => engineOf.get(a.runId)?.window).filter((w): w is string => Boolean(w)).sort().pop() ?? scopeWindow
   let added = 0
   let refreshed = 0
+  let history = 0
   for (const o of opps) {
+    const win = windowOf(o)
     const { rows } = await seoDb().query(
-      `INSERT INTO geo.opportunities (site_id, rule_key, generator_version, prompt_keys, category, gap_type, target_kind, target_url, title, action, rationale, human_check, evidence, priority)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+      `INSERT INTO geo.opportunities (site_id, rule_key, generator_version, prompt_keys, category, gap_type, target_kind, target_url, title, action, rationale, human_check, evidence, priority,
+                                      first_window, last_window, weeks)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15, ARRAY[$16]::text[])
        ON CONFLICT (site_id, rule_key) DO UPDATE SET current = TRUE, generated_at = NOW(),
+         first_window = LEAST(COALESCE(geo.opportunities.first_window, EXCLUDED.first_window), EXCLUDED.first_window),
+         last_window = GREATEST(COALESCE(geo.opportunities.last_window, EXCLUDED.last_window), EXCLUDED.last_window),
+         weeks = ARRAY(SELECT DISTINCT w FROM unnest(geo.opportunities.weeks || EXCLUDED.weeks) AS w ORDER BY w),
+         cleared_window = NULL, cleared_reason = NULL,
          generator_version = CASE WHEN geo.opportunities.status = 'proposed' THEN EXCLUDED.generator_version ELSE geo.opportunities.generator_version END,
          prompt_keys = CASE WHEN geo.opportunities.status = 'proposed' THEN EXCLUDED.prompt_keys ELSE geo.opportunities.prompt_keys END,
          gap_type = CASE WHEN geo.opportunities.status = 'proposed' THEN EXCLUDED.gap_type ELSE geo.opportunities.gap_type END,
@@ -1050,23 +1125,37 @@ export async function generate(siteId: string, by: string) {
          human_check = CASE WHEN geo.opportunities.status = 'proposed' THEN EXCLUDED.human_check ELSE geo.opportunities.human_check END,
          evidence = CASE WHEN geo.opportunities.status = 'proposed' THEN EXCLUDED.evidence ELSE geo.opportunities.evidence END,
          priority = CASE WHEN geo.opportunities.status = 'proposed' THEN EXCLUDED.priority ELSE geo.opportunities.priority END
-       RETURNING (xmax = 0) AS inserted`,
-      [siteId, o.ruleKey, GENERATOR_VERSION, o.promptKeys, o.category, o.gapType, o.targetKind, o.targetUrl, o.title, o.action, o.rationale, o.humanCheck, JSON.stringify(o.evidence), o.priority]
+       RETURNING id, (xmax = 0) AS inserted`,
+      [siteId, o.ruleKey, GENERATOR_VERSION, o.promptKeys, o.category, o.gapType, o.targetKind, o.targetUrl, o.title, o.action, o.rationale, o.humanCheck, JSON.stringify(o.evidence), o.priority, win, weekOf(win)]
     )
     if (rows[0].inserted) added++
     else refreshed++
+    /* The week's evidence is kept whatever the task's status: a decided task's own evidence stays as
+       decided, and what later weeks found is appended here (the same evidence in the same week once). */
+    const { rowCount } = await seoDb().query(
+      `INSERT INTO geo.opportunity_evidence (site_id, opportunity_id, window_key, week, generator_version, evidence, sha256)
+       SELECT $1::uuid, $2::uuid, $3::varchar, $4::varchar, $5::varchar, $6::jsonb, $7::char(64)
+        WHERE NOT EXISTS (SELECT 1 FROM geo.opportunity_evidence e WHERE e.opportunity_id = $2::uuid AND e.window_key = $3::varchar AND e.evidence = $6::jsonb)
+       ON CONFLICT (opportunity_id, window_key, sha256) DO NOTHING`,
+      [siteId, rows[0].id, win, weekOf(win), GENERATOR_VERSION, JSON.stringify(o.evidence), sha(o.evidence)]
+    )
+    history += rowCount ?? 0
   }
+  /* Not found any more: in this week's answers, or because the rules that found it changed — said apart. */
   const { rowCount: stale } = await seoDb().query(
-    `UPDATE geo.opportunities SET current = FALSE WHERE site_id = $1 AND current AND NOT (rule_key = ANY($2))`,
-    [siteId, opps.map((o) => o.ruleKey)]
+    `UPDATE geo.opportunities SET current = FALSE, cleared_window = $3,
+            cleared_reason = CASE WHEN generator_version = $4 THEN 'not_found' ELSE 'rules_changed' END
+      WHERE site_id = $1 AND current AND NOT (rule_key = ANY($2))`,
+    [siteId, opps.map((o) => o.ruleKey), scopeWindow, GENERATOR_VERSION]
   )
   const count = (c: Cohort) => opps.filter((o) => (o.evidence.cohort ?? "api") === c).length
-  return { added, refreshed, superseded, noLongerFound: stale ?? 0, pagesChecked: pages.length, baseline: count("api"), consumerApps: count("app") }
+  return { added, refreshed, superseded, noLongerFound: stale ?? 0, evidenceRecorded: history, window: scopeWindow, pagesChecked: pages.length, baseline: count("api"), consumerApps: count("app") }
 }
 
 export async function opportunitiesView(siteId: string) {
   const { rows } = await seoDb().query(
-    `SELECT * FROM geo.opportunities WHERE site_id = $1
+    `SELECT o.*, (SELECT COUNT(*) FROM geo.opportunity_evidence e WHERE e.opportunity_id = o.id)::int AS evidence_weeks
+       FROM geo.opportunities o WHERE o.site_id = $1
       ORDER BY CASE status WHEN 'proposed' THEN 0 WHEN 'approved' THEN 1 WHEN 'deferred' THEN 2 ELSE 3 END, current DESC, priority, rule_key`,
     [siteId]
   )
@@ -1091,8 +1180,27 @@ export async function opportunitiesView(siteId: string) {
       decidedBy: o.decided_by,
       decidedAt: o.decided_at ? new Date(o.decided_at).toISOString() : null,
       decisionNote: o.decision_note,
+      /** Week-by-week tracking: when it was first and last found, in how many weeks, and since when not. */
+      tracking: {
+        firstWindow: o.first_window,
+        lastWindow: o.last_window,
+        weeks: (o.weeks ?? []).length,
+        weekList: o.weeks ?? [],
+        clearedWindow: o.cleared_window,
+        clearedReason: o.cleared_reason as "not_found" | "rules_changed" | null,
+        evidenceRecords: o.evidence_weeks,
+      },
     })),
   }
+}
+
+/** Every week's evidence for one task, newest first (append-only). */
+export async function opportunityHistory(siteId: string, id: string) {
+  const { rows } = await seoDb().query(
+    `SELECT window_key, week, generator_version, evidence, created_at FROM geo.opportunity_evidence WHERE opportunity_id = $1 AND site_id = $2 ORDER BY window_key DESC, created_at DESC`,
+    [id, siteId]
+  )
+  return rows.map((r) => ({ window: r.window_key, week: r.week, generatorVersion: r.generator_version, evidence: r.evidence, recordedAt: new Date(r.created_at).toISOString() }))
 }
 
 export async function decideOpportunity(siteId: string, id: string, status: unknown, note: unknown, by: string) {

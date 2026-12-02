@@ -1,6 +1,7 @@
 import { seoDb } from "../seo/db"
 import { EXTRACTOR_VERSION } from "./intel/entities"
 import { GENERATOR_VERSION, matchPages } from "./intel/opportunities"
+import { resolvedSlots } from "./observations"
 import { GeoError } from "./types"
 
 /**
@@ -48,18 +49,21 @@ export async function createValidationSet(siteId: string, input: { runIds?: unkn
   const notFresh = runs.filter((r) => r.purpose !== "weekly")
   if (notFresh.length)
     throw new GeoError(`The check needs fresh weekly answers; ${notFresh.map((r) => `${r.id.slice(0, 8)} (${r.purpose})`).join(", ")} ${notFresh.length === 1 ? "is" : "are"} not. The baselines were used to tune ${EXTRACTOR_VERSION}.`)
+  /* The same logical observation every other view reads: each week's run with its retries resolved. */
+  const resolved = await Promise.all(runIds.map((id) => resolvedSlots(siteId, id)))
+  const familyIds = resolved.flatMap((r) => r.runIds)
   const { rows: analyses } = await seoDb().query(
     `SELECT DISTINCT ON (run_id) id, run_id FROM geo.analyses WHERE site_id = $1 AND run_id = ANY($2) AND extractor_version = $3 ORDER BY run_id, created_at DESC`,
-    [siteId, runIds, EXTRACTOR_VERSION]
+    [siteId, familyIds, EXTRACTOR_VERSION]
   )
-  const missing = runIds.filter((r) => !analyses.some((a) => a.run_id === r))
+  const missing = familyIds.filter((r) => !analyses.some((a) => a.run_id === r))
   if (missing.length) throw new GeoError(`Analyse ${missing.map((r) => r.slice(0, 8)).join(", ")} with ${EXTRACTOR_VERSION} first (Competitors → Analyse stored answers).`)
   const { rows: answers } = await seoDb().query(
     `SELECT r.id, r.run_id, r.provider, p.key, v.text, p.category, LEFT(r.answer, 600) AS excerpt
        FROM geo.requests r JOIN geo.prompt_versions v ON v.id = r.prompt_version_id AND v.site_id = r.site_id JOIN geo.prompts p ON p.id = v.prompt_id AND p.site_id = v.site_id
-      WHERE r.site_id = $1 AND r.run_id = ANY($2) AND NOT v.branded AND r.state IN ('succeeded', 'partial') AND COALESCE(LENGTH(r.answer), 0) > 0
+      WHERE r.site_id = $1 AND r.id = ANY($2) AND NOT v.branded AND r.state IN ('succeeded', 'partial') AND COALESCE(LENGTH(r.answer), 0) > 0
       ORDER BY p.key, r.provider`,
-    [siteId, runIds]
+    [siteId, resolved.flatMap((r) => r.answerIds)]
   )
   const { rows: ms } = await seoDb().query(
     `SELECT m.request_id, m.name, m.entity_type, m.quote FROM geo.mentions m WHERE m.site_id = $1 AND m.analysis_id = ANY($2) AND m.entity_type IN ('competitor', 'candidate', 'discovered')
