@@ -1,4 +1,4 @@
-import type { SourceLabel } from "./sources"
+import { isNavigation, type SourceLabel } from "./sources"
 
 /**
  * Recommended GEO tasks, worked out by rules from what is already stored: the answers and their
@@ -20,7 +20,15 @@ import type { SourceLabel } from "./sources"
  * 3 = corporate, competitor-discovery and community.
  */
 
-export const GENERATOR_VERSION = "opps-v1"
+/**
+ * opps-v2 (3 Dec 2026), from validating opps-v1 against the 50 baseline answers: pages are matched
+ * by a relevance score (page type, question intent, where and how rare the matched words are) with
+ * a minimum confidence, and policy / contact / utility pages never qualify; authority tasks are
+ * consolidated (brand websites fold into their brand, editorial sources group unless strong,
+ * marketplaces become one channel decision, map and search links are not sources); and the API
+ * baseline and consumer-app captures are generated as separate cohorts.
+ */
+export const GENERATOR_VERSION = "opps-v2"
 
 export interface OppAnswer {
   /** False for a capture whose source list is incomplete: its citations cannot be counted. */
@@ -47,6 +55,8 @@ export interface OppCitation {
   kind: "inline" | "source" | "text_link"
   title: string | null
   label: SourceLabel
+  /** When the host is a brand's own website (verified domain, or by its name): that brand. */
+  brand?: string | null
 }
 
 export interface OppPage {
@@ -80,7 +90,9 @@ export interface OppMention {
 export interface Evidence {
   answers: Array<{ requestId: string; runId: string; provider: string; mode: string; promptKey: string; excerpt: string; verdict: string | null }>
   sources: Array<{ host: string; label: SourceLabel; answers: number; urls: string[] }>
-  pages?: Array<{ url: string; title: string | null; matched: string[]; indexable: boolean }>
+  pages?: Array<{ url: string; title: string | null; matched: string[]; indexable: boolean; pageType?: PageType; confidence?: number }>
+  /** Which measurement the evidence comes from: the API baseline or consumer-app captures. Never both. */
+  cohort?: Cohort
   competitors?: Array<{ name: string; answers: number }>
   claims?: Array<{ claimId: string; requestId: string; quote: string; verdict: string; reason: string }>
   /** Provider-specific gaps: the answers from engines that DID recognise PranaJiva, and what they cited. */
@@ -145,25 +157,115 @@ export function keywords(question: string): string[] {
 
 const indexable = (p: OppPage) => (p.status ?? 0) === 200 && !/noindex/i.test(p.robots ?? "")
 
+export type Cohort = "api" | "app"
+
+/** What a page is, from its address. Utility pages (policies, contact, cart, tools) never answer a question. */
+export type PageType = "home" | "product" | "catalogue" | "ritual" | "ingredient" | "article" | "topic" | "corporate" | "brand" | "tool" | "utility" | "other"
+
+export function pageType(url: string): { type: PageType; hub: boolean } {
+  let path = "/"
+  try {
+    path = new URL(url).pathname.toLowerCase().replace(/\/+$/, "") || "/"
+  } catch {
+    return { type: "other", hub: false }
+  }
+  const segs = path.split("/").filter(Boolean)
+  const hub = segs.length === 1
+  if (path === "/") return { type: "home", hub: true }
+  if (/(^|\/|-)(privacy|terms|policy|policies|shipping|returns?|refunds?|contact|cart|checkout|account|login|signup|sample|search|sitemap|editorial-policy|disclaimer|cookies?)(-|\/|$)/.test(path)) return { type: "utility", hub }
+  if (/(tracker|quiz|calculator)/.test(path) || segs[0] === "knowledge" && segs[1] === "author") return { type: "tool", hub }
+  if (segs[0] === "shop") return { type: hub ? "catalogue" : "product", hub }
+  if (segs[0] === "collections" || segs[0] === "categories") return { type: "catalogue", hub }
+  if (segs[0] === "rituals") return { type: "ritual", hub }
+  if (segs[0] === "ingredients") return { type: "ingredient", hub }
+  if (segs[0] === "knowledge") return { type: segs[1] === "topic" || segs[1] === "for" || hub ? "topic" : "article", hub: hub || segs[1] === "topic" || segs[1] === "for" }
+  if (segs[0].startsWith("corporate")) return { type: "corporate", hub: false }
+  if (segs[0] === "about" || segs[0] === "journey") return { type: "brand", hub: false }
+  return { type: "other", hub }
+}
+
+/** Which page types can answer a question of each category: the best fit, then acceptable ones. */
+const INTENT: Record<string, { primary: PageType[]; secondary: PageType[] }> = {
+  product: { primary: ["product"], secondary: ["catalogue", "ritual", "ingredient"] },
+  ingredient: { primary: ["ingredient"], secondary: ["article", "ritual", "topic", "product"] },
+  ritual: { primary: ["ritual"], secondary: ["article", "topic", "ingredient", "product"] },
+  corporate: { primary: ["corporate"], secondary: ["product"] },
+  competitor: { primary: ["brand", "catalogue"], secondary: ["ritual", "topic"] },
+  brand: { primary: ["brand"], secondary: ["catalogue"] },
+}
+const NEVER: PageType[] = ["utility", "tool", "home", "other"]
+
+/** The site's own words for the same thing ("shampoo" ↔ "hair cleanse"). */
+const SYNONYMS: Record<string, string[]> = {
+  shampoo: ["hair-cleanse", "cleanse", "cleansing", "hair-wash"],
+  wash: ["cleanse", "cleansing"],
+  sesame: ["til", "tila"],
+  oil: ["tila"],
+  bath: ["snan", "bathe", "bathing"],
+  workshop: ["wellness", "session"],
+  session: ["workshop", "wellness"],
+  dinacharya: ["daily-routine", "routine"],
+  ritucharya: ["daily-routine", "season"],
+  gifting: ["gift", "hamper"],
+  powder: ["powder"],
+}
+
+/** Confidence needed to call a page the place to improve; below PARTIAL it is not shown at all. */
+export const PAGE_CONFIDENCE = 0.5
+export const PAGE_PARTIAL = 0.25
+
+export interface PageMatch extends OppPage {
+  matched: string[]
+  pageType: PageType
+  confidence: number
+}
+
 /**
- * Pages whose address, title or description carry the question's words. Strong = two of them (one
- * when the question has only one): deliberately generous, because writing a duplicate page is worse
- * than a person checking an existing one first. Partial = one word, listed for checking.
+ * Pages scored for a question: how much of the question's meaning (keywords weighted by how rare
+ * they are on the site) the page's address and title carry — its description counts for less —
+ * adjusted for whether that kind of page can answer that kind of question. Policy, contact, cart
+ * and tool pages never qualify. Strong = at or above PAGE_CONFIDENCE (the page to improve); partial
+ * = listed for a person to check. The more specific page wins a near tie.
  */
-export function matchPages(question: string, pages: OppPage[]): { strong: Array<OppPage & { matched: string[] }>; partial: Array<OppPage & { matched: string[] }> } {
+export function matchPages(question: string, pages: OppPage[], category = "product"): { strong: PageMatch[]; partial: PageMatch[] } {
   const kw = keywords(question)
   if (!kw.length) return { strong: [], partial: [] }
-  const need = Math.min(2, kw.length)
-  const scored = pages
-    .map((p) => {
-      const hay = ` ${`${p.url} ${p.title ?? ""} ${p.description ?? ""}`.toLowerCase().replace(/[^a-z0-9]+/g, " ")} `
-      const words = new Set(hay.trim().split(" ").map(stem))
-      const matched = kw.filter((k) => words.has(k))
-      return { ...p, matched }
-    })
-    .filter((p) => p.matched.length)
-    .sort((a, b) => b.matched.length - a.matched.length || Number(indexable(b)) - Number(indexable(a)) || a.url.length - b.url.length)
-  return { strong: scored.filter((p) => p.matched.length >= need).slice(0, 3), partial: scored.filter((p) => p.matched.length < need).slice(0, 3) }
+  const intent = INTENT[category] ?? INTENT.product
+  const fields = (p: OppPage) => {
+    const tok = (s: string) => new Set(s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().split(" ").filter(Boolean).map(stem))
+    let slug = ""
+    try {
+      slug = new URL(p.url).pathname
+    } catch {
+      slug = p.url
+    }
+    const slugJoined = slug.toLowerCase()
+    return { slug: tok(slug), slugJoined, title: tok(p.title ?? ""), desc: tok(p.description ?? "") }
+  }
+  const F = pages.map((p) => ({ p, f: fields(p) }))
+  const has = (f: ReturnType<typeof fields>, k: string, where: "slug" | "title" | "desc") =>
+    [k, ...(SYNONYMS[k] ?? [])].some((w) => (w.includes("-") ? where === "slug" && f.slugJoined.includes(w) : f[where].has(stem(w))))
+  /* Rarity across the site: a word on every page ("ritual", "powder") says less than "beetroot". A
+     word on no page at all ("alternatives", "cosmetic") cannot tell pages apart: it is left out of
+     the weighing and costs every page a little confidence instead. */
+  const df = new Map(kw.map((k) => [k, F.filter(({ f }) => has(f, k, "slug") || has(f, k, "title") || has(f, k, "desc")).length]))
+  const weight = new Map(kw.map((k) => [k, df.get(k) ? Math.log(1 + pages.length / df.get(k)!) : 0]))
+  const total = kw.reduce((n, k) => n + (weight.get(k) ?? 0), 0) || 1
+  const unknownPenalty = Math.pow(0.9, kw.filter((k) => !df.get(k)).length)
+  const scored: PageMatch[] = []
+  for (const { p, f } of F) {
+    const { type, hub } = pageType(p.url)
+    if (NEVER.includes(type)) continue
+    const matched = kw.filter((k) => has(f, k, "slug") || has(f, k, "title") || has(f, k, "desc"))
+    if (!matched.length) continue
+    const raw = kw.reduce((n, k) => n + (weight.get(k) ?? 0) * (has(f, k, "slug") || has(f, k, "title") ? 1 : has(f, k, "desc") ? 0.35 : 0), 0) / total
+    const fit = intent.primary.includes(type) ? 1.15 : intent.secondary.includes(type) ? 0.85 : 0.45
+    const confidence = Math.round(Math.min(1, raw * fit * (hub ? 0.85 : 1) * unknownPenalty) * 100) / 100
+    if (confidence < PAGE_PARTIAL) continue
+    scored.push({ ...p, matched, pageType: type, confidence })
+  }
+  scored.sort((a, b) => b.confidence - a.confidence || Number(indexable(b)) - Number(indexable(a)) || b.url.length - a.url.length)
+  return { strong: scored.filter((p) => p.confidence >= PAGE_CONFIDENCE).slice(0, 3), partial: scored.filter((p) => p.confidence < PAGE_CONFIDENCE).slice(0, 3) }
 }
 
 /* ── Priority ───────────────────────────────────────────────────────────────────────────────── */
@@ -202,7 +304,7 @@ function answerEv(a: OppAnswer) {
 function sourcesFor(requestIds: Set<string>, citations: OppCitation[], exclude: SourceLabel[] = ["owned"]) {
   const by = new Map<string, { host: string; label: SourceLabel; answers: Set<string>; urls: Set<string> }>()
   for (const c of citations) {
-    if (!requestIds.has(c.requestId) || c.kind === "text_link" || exclude.includes(c.label)) continue
+    if (!requestIds.has(c.requestId) || c.kind === "text_link" || exclude.includes(c.label) || isNavigation(c.url)) continue
     const e = by.get(c.host) ?? { host: c.host, label: c.label, answers: new Set<string>(), urls: new Set<string>() }
     e.answers.add(c.requestId)
     if (c.kind === "inline" && !c.url.includes("vertexaisearch.cloud.google.com")) e.urls.add(c.url)
@@ -220,6 +322,8 @@ export function generateOpportunities(input: {
   claims: OppClaim[]
   pages: OppPage[]
   siteBase: string
+  /** The measurement these answers belong to. Call once per cohort: API and app answers are never mixed. */
+  cohort?: Cohort
 }): Opportunity[] {
   const out: Opportunity[] = []
   const { answers, citations, mentions, claims, pages } = input
@@ -235,16 +339,16 @@ export function generateOpportunities(input: {
     return [...comp.entries()].map(([name, n]) => ({ name, answers: n })).sort((a, b) => b.answers - a.answers).slice(0, 8)
   }
   /** Where the fix lands for a question: improve a page, fix indexing, a new page, or unknown without a page list. */
-  const landing = (question: string): Pick<Opportunity, "targetKind" | "targetUrl" | "action" | "humanCheck"> & { pageEv: Evidence["pages"] } => {
-    const { strong, partial } = inventory ? matchPages(question, pages) : { strong: [], partial: [] }
+  const landing = (question: string, category: string): Pick<Opportunity, "targetKind" | "targetUrl" | "action" | "humanCheck"> & { pageEv: Evidence["pages"] } => {
+    const { strong, partial } = inventory ? matchPages(question, pages, category) : { strong: [], partial: [] }
     const target = strong.find(indexable) ?? strong[0] ?? null
-    const pageEv = [...strong, ...partial].map((p) => ({ url: p.url, title: p.title, matched: p.matched, indexable: indexable(p) }))
+    const pageEv = [...strong, ...partial].map((p) => ({ url: p.url, title: p.title, matched: p.matched, indexable: indexable(p), pageType: p.pageType, confidence: p.confidence }))
     if (!inventory)
       return { pageEv, targetKind: "unknown", targetUrl: null, action: "Run the SEO check so OPS has the site's page list, then generate again. Until then it is not known whether a page already answers this.", humanCheck: "Search the site for a page that answers this question before writing anything new." }
     if (target && !indexable(target))
       return { pageEv, targetKind: "technical", targetUrl: target.url, action: `Make ${target.url} indexable (status ${target.status ?? "unknown"}${/noindex/i.test(target.robots ?? "") ? ", noindex" : ""}) and include it in the sitemap; then submit it through IndexNow.`, humanCheck: "Confirm the page should be public and that its wording answers the question." }
     if (target)
-      return { pageEv, targetKind: "existing", targetUrl: target.url, action: `Improve the existing page rather than writing a new one: answer “${question}” plainly near the top, name the specific herbs, steps or products, add a short FAQ with the same wording, and keep facts sourced.${target.inSitemap ? "" : " Add it to the sitemap."} Then submit it through IndexNow.`, humanCheck: `Read the current wording of ${target.url}: does it already answer the question directly? Only the address, title and description were matched (${target.matched.join(", ")}).` }
+      return { pageEv, targetKind: "existing", targetUrl: target.url, action: `Improve the existing page rather than writing a new one: answer “${question}” plainly near the top, name the specific herbs, steps or products, add a short FAQ with the same wording, and keep facts sourced.${target.inSitemap ? "" : " Add it to the sitemap."} Then submit it through IndexNow.`, humanCheck: `Read the current wording of ${target.url}: does it already answer the question directly? Matched on its address, title and description only (${target.matched.join(", ")}; ${target.pageType} page, confidence ${Math.round(target.confidence * 100)}%), not on the page's full text.` }
     return { pageEv, targetKind: "new", targetUrl: null, action: partial.length ? `Check the possibly related pages first (${partial.map((p) => p.url).join(", ")}); if none answers it, draft a page that does — specific, sourced, with no claims beyond the approved facts.` : "Draft a page that answers the question directly — specific, sourced, with no claims beyond the approved facts. Not published automatically.", humanCheck: "Confirm the site has no page on this under another name, and that PranaJiva genuinely offers what the page would say." }
   }
 
@@ -259,7 +363,7 @@ export function generateOpportunities(input: {
     const ids = new Set(missing.map((a) => a.requestId))
     const competing = sourcesFor(ids, citations)
     const competitors = competitorsIn(ids)
-    const land = landing(first.promptText)
+    const land = landing(first.promptText, first.category)
     if (!found.length) {
       const engines = [...new Set(missing.map(engineOf))].join(", ")
       out.push({
@@ -350,19 +454,32 @@ export function generateOpportunities(input: {
     })
   }
 
-  /* 4b. Authority gap (competitors): a brand put forward, or its website cited, in two or more answers where PranaJiva is missing. */
+  /* 4b. Authority gap (commercial competitors): one task per brand — its mentions where PranaJiva is
+     missing and the citations of its own website together, in two or more answers. A brand's website
+     is a competitor, never a "source engines trust". */
   const absent = new Set(usable.filter((a) => !a.branded && a.entity !== "brand").map((a) => a.requestId))
   const promptOfReq = new Map(usable.map((a) => [a.requestId, a]))
-  const byComp = new Map<string, Set<string>>()
+  const byComp = new Map<string, { name: string; reqs: Set<string>; viaSite: Set<string> }>()
+  const brandKey = (n: string) => n.toLowerCase()
   for (const m of mentions)
-    if (absent.has(m.requestId) && (m.entityType === "competitor" || m.entityType === "candidate") && (m.kind === "recommended" || m.kind === "cited_only"))
-      byComp.set(m.name, (byComp.get(m.name) ?? new Set<string>()).add(m.requestId))
-  for (const [name, reqs] of byComp) {
+    if (absent.has(m.requestId) && (m.entityType === "competitor" || m.entityType === "candidate") && (m.kind === "recommended" || m.kind === "cited_only")) {
+      const e = byComp.get(brandKey(m.name)) ?? { name: m.name, reqs: new Set<string>(), viaSite: new Set<string>() }
+      e.reqs.add(m.requestId)
+      byComp.set(brandKey(m.name), e)
+    }
+  for (const c of citations)
+    if (absent.has(c.requestId) && c.label === "competitor" && c.brand && c.kind !== "text_link" && !isNavigation(c.url)) {
+      const e = byComp.get(brandKey(c.brand)) ?? { name: c.brand, reqs: new Set<string>(), viaSite: new Set<string>() }
+      e.reqs.add(c.requestId)
+      e.viaSite.add(c.host)
+      byComp.set(brandKey(c.brand), e)
+    }
+  for (const { name, reqs, viaSite } of byComp.values()) {
     if (reqs.size < 2) continue
     const list = [...reqs].map((r) => promptOfReq.get(r)!).filter(Boolean)
     const keys = [...new Set(list.map((a) => a.promptKey))].sort()
     out.push({
-      ruleKey: `authority:competitor:${name.toLowerCase()}`,
+      ruleKey: `authority:competitor:${brandKey(name)}`,
       promptKeys: keys,
       category: null,
       gapType: "authority_gap",
@@ -370,67 +487,105 @@ export function generateOpportunities(input: {
       targetUrl: null,
       title: `${name} is put forward where PranaJiva is missing`,
       action: `Study why engines choose ${name} for ${keys.join(", ")}: which of its pages and third-party mentions are cited, what it states that PranaJiva's pages do not (composition, origin, use), and where it is listed. Close the gaps with accurate PranaJiva content — never by imitating claims PranaJiva cannot evidence.`,
-      rationale: `Put forward or cited in ${reqs.size} answers (${[...new Set(list.map(engineOf))].join(", ")}) where PranaJiva is not named. A hypothesis about relative authority, not proof of cause.`,
-      humanCheck: "Confirm it is a real, comparable brand (Competitors tab) before treating it as a benchmark.",
+      rationale: `Put forward or cited in ${reqs.size} answers (${[...new Set(list.map(engineOf))].join(", ")}) where PranaJiva is not named${viaSite.size ? `, including citations of ${[...viaSite].join(", ")}` : ""}. A hypothesis about relative authority, not proof of cause.`,
+      humanCheck: `Confirm it is a real, comparable brand (Competitors tab) before treating it as a benchmark${viaSite.size ? `; ${[...viaSite].join(", ")} is matched to ${name} by its name or verified domain — check in Sources` : ""}.`,
       evidence: { answers: list.map(answerEv), sources: sourcesFor(reqs, citations), competitors: [{ name, answers: reqs.size }] },
       priority: keys.some((k) => priorityFor(k, list.find((a) => a.promptKey === k)!.category) === 1) ? 1 : 2,
     })
   }
 
-  /* 4. External authority, marketplaces and community — by website, across the questions where PranaJiva is missing. */
-  const missingIds = new Set(usable.filter((a) => !a.branded && a.entity !== "brand").map((a) => a.requestId))
-  const promptOf = new Map(usable.map((a) => [a.requestId, a]))
-  for (const s of sourcesFor(missingIds, citations, ["owned", "competitor"])) {
-    if (s.answers < 2 && s.label !== "marketplace") continue
-    const reqs = [...new Set(citations.filter((c) => c.host === s.host && missingIds.has(c.requestId)).map((c) => c.requestId))]
-    const keys = [...new Set(reqs.map((r) => promptOf.get(r)!.promptKey))].sort()
-    const evAnswers = reqs.map((r) => answerEv(promptOf.get(r)!))
-    const topPriority = Math.min(...keys.map((k) => priorityFor(k, promptOf.get(reqs.find((r) => promptOf.get(r)!.promptKey === k)!)!.category))) as 1 | 2 | 3
-    if (s.label === "marketplace")
-      out.push({
-        ruleKey: `marketplace:${s.host}`,
-        promptKeys: keys,
-        category: "product",
-        gapType: "commercial_availability",
-        targetKind: "external",
-        targetUrl: null,
-        title: `${s.host} is where AI engines send buyers`,
-        action: `Assess whether a listing on ${s.host} fits PranaJiva's channel plan (margins, fulfilment, brand control). If it does, list with the same names, composition and prices as pranajiva.in.`,
-        rationale: `Cited in ${s.answers} answer(s) where PranaJiva is missing. A hypothesis about where engines look for shopping answers — not proof that a listing would be cited.`,
-        humanCheck: "Commercial decision for the owner; no listing is created from here.",
-        evidence: { answers: evAnswers, sources: [s] },
-        priority: Math.min(topPriority, 2) as 1 | 2,
-      })
-    else if (s.label === "community")
-      out.push({
-        ruleKey: `community:${s.host}`,
-        promptKeys: keys,
-        category: null,
-        gapType: "authority_gap",
-        targetKind: "external",
-        targetUrl: null,
-        title: `${s.host} content is cited for these questions`,
-        action: `Consider genuinely useful PranaJiva content on ${s.host} for these questions (how-to videos, answers in your own name). No posting on anyone else's behalf, no fake reviews.`,
-        rationale: `Cited in ${s.answers} answer(s) where PranaJiva is missing. A hypothesis, not proof of cause.`,
-        humanCheck: "Decide whether this channel is worth the effort.",
-        evidence: { answers: evAnswers, sources: [s] },
-        priority: 3,
-      })
-    else
-      out.push({
-        ruleKey: `authority:${s.host}`,
-        promptKeys: keys,
-        category: null,
-        gapType: "authority_gap",
-        targetKind: "external",
-        targetUrl: null,
-        title: `${s.host} is a source AI engines trust for these questions`,
-        action: `Look at what ${s.host} publishes on these topics and whether there is a legitimate route to be included: an expert contribution, a factual correction, an editorial feature or a directory listing. Nothing paid presented as editorial, no fabricated citations.`,
-        rationale: `Cited in ${s.answers} answer(s) where PranaJiva is missing${s.label === "unknown" ? " (the kind of website is not labelled yet — label it in Sources)" : ` (${s.label})`}. A hypothesis about authority, not proof of cause.`,
-        humanCheck: "Open the cited pages and judge whether PranaJiva belongs there.",
-        evidence: { answers: evAnswers, sources: [s] },
-        priority: s.label === "institution" ? 3 : topPriority === 1 ? 2 : 3,
-      })
+  /* 4c–e. Other websites cited where PranaJiva is missing, by kind. Brand websites are covered above. */
+  const missingIds = absent
+  const promptOf = promptOfReq
+  const external = sourcesFor(missingIds, citations, ["owned", "competitor"])
+  const reqsOf = (host: string) => [...new Set(citations.filter((c) => c.host === host && missingIds.has(c.requestId) && c.kind !== "text_link" && !isNavigation(c.url)).map((c) => c.requestId))]
+  const keysOf = (reqs: string[]) => [...new Set(reqs.map((r) => promptOf.get(r)!.promptKey))].sort()
+  const enginesOf = (reqs: string[]) => [...new Set(reqs.map((r) => engineOf(promptOf.get(r)!)))]
+  const prio = (reqs: string[]) => Math.min(...reqs.map((r) => priorityFor(promptOf.get(r)!.promptKey, promptOf.get(r)!.category))) as 1 | 2 | 3
+
+  /* 4c. Marketplaces: one channel decision, every marketplace engines send buyers to, ranked. */
+  const markets = external.filter((s) => s.label === "marketplace")
+  if (markets.length) {
+    const reqs = [...new Set(markets.flatMap((s) => reqsOf(s.host)))]
+    out.push({
+      ruleKey: "marketplaces",
+      promptKeys: keysOf(reqs),
+      category: "product",
+      gapType: "commercial_availability",
+      targetKind: "external",
+      targetUrl: null,
+      title: `AI engines send buyers to ${markets.length} marketplace${markets.length === 1 ? "" : "s"} where PranaJiva is not named`,
+      action: `Decide which marketplaces fit PranaJiva's channel plan (margins, fulfilment, brand control): ${markets.map((s) => `${s.host} (${s.answers})`).join(", ")}. Where one does, list with the same names, composition and prices as pranajiva.in.`,
+      rationale: `Marketplaces are cited in ${reqs.length} answer(s) where PranaJiva is missing. A hypothesis about where engines look for shopping answers — not proof that a listing would be cited.`,
+      humanCheck: "Commercial decision for the owner; no listing is created from here.",
+      evidence: { answers: reqs.map((r) => answerEv(promptOf.get(r)!)), sources: markets },
+      priority: Math.min(prio(reqs), 2) as 1 | 2,
+    })
+  }
+
+  /* 4d. Community channels with two or more answers. */
+  for (const s of external.filter((x) => x.label === "community" && x.answers >= 2)) {
+    const reqs = reqsOf(s.host)
+    out.push({
+      ruleKey: `community:${s.host}`,
+      promptKeys: keysOf(reqs),
+      category: null,
+      gapType: "authority_gap",
+      targetKind: "external",
+      targetUrl: null,
+      title: `${s.host} content is cited for these questions`,
+      action: `Consider genuinely useful PranaJiva content on ${s.host} for these questions (how-to videos, answers in your own name). No posting on anyone else's behalf, no fake reviews.`,
+      rationale: `Cited in ${s.answers} answer(s) where PranaJiva is missing. A hypothesis, not proof of cause.`,
+      humanCheck: "Decide whether this channel is worth the effort.",
+      evidence: { answers: reqs.map((r) => answerEv(promptOf.get(r)!)), sources: [s] },
+      priority: 3,
+    })
+  }
+
+  /* 4e. Publishers, institutions and unlabelled websites. A website gets its own task only when it is
+     consistently cited — three or more answers, or by more than one engine — the rest are grouped by
+     question category so a reviewer sees one list, not one task per website. One citation is not a pattern. */
+  const others = external.filter((s) => s.label !== "marketplace" && s.label !== "community" && s.answers >= 2)
+  const strong = others.filter((s) => s.answers >= 3 || enginesOf(reqsOf(s.host)).length >= 2)
+  for (const s of strong) {
+    const reqs = reqsOf(s.host)
+    out.push({
+      ruleKey: `authority:${s.host}`,
+      promptKeys: keysOf(reqs),
+      category: null,
+      gapType: "authority_gap",
+      targetKind: "external",
+      targetUrl: null,
+      title: `${s.host} is consistently cited where PranaJiva is missing`,
+      action: `Look at what ${s.host} publishes on these topics and whether there is a legitimate route to be included: an expert contribution, a factual correction, an editorial feature or a directory listing. Nothing paid presented as editorial, no fabricated citations.`,
+      rationale: `Cited in ${s.answers} answer(s) (${enginesOf(reqs).join(", ")}) where PranaJiva is missing${s.label === "unknown" ? " (the kind of website is not labelled yet — label it in Sources)" : ` (${s.label})`}. A hypothesis about authority, not proof of cause.`,
+      humanCheck: "Open the cited pages and judge whether PranaJiva belongs there.",
+      evidence: { answers: reqs.map((r) => answerEv(promptOf.get(r)!)), sources: [s] },
+      priority: s.label === "institution" ? 3 : prio(reqs) === 1 ? 2 : 3,
+    })
+  }
+  const grouped = others.filter((s) => !strong.includes(s))
+  const byCat = new Map<string, typeof grouped>()
+  for (const s of grouped) {
+    const cat = promptOf.get(reqsOf(s.host)[0])!.category
+    byCat.set(cat, [...(byCat.get(cat) ?? []), s])
+  }
+  for (const [cat, list] of byCat) {
+    const reqs = [...new Set(list.flatMap((s) => reqsOf(s.host)))]
+    out.push({
+      ruleKey: `authority:sources:${cat}`,
+      promptKeys: keysOf(reqs),
+      category: cat,
+      gapType: "authority_gap",
+      targetKind: "external",
+      targetUrl: null,
+      title: `${list.length} other website${list.length === 1 ? "" : "s"} cited on ${cat} questions where PranaJiva is missing`,
+      action: `Review these websites together and pick the few worth a legitimate route in (expert contribution, correction, feature, directory): ${list.map((s) => s.host).join(", ")}. Nothing paid presented as editorial.`,
+      rationale: "Each is cited in two answers from one engine — not yet a consistent pattern. Grouped so the list can be scanned once.",
+      humanCheck: "Label them in Sources (publisher, institution, brand) — a brand website then moves to its brand's task.",
+      evidence: { answers: reqs.map((r) => answerEv(promptOf.get(r)!)), sources: list },
+      priority: 3,
+    })
   }
 
   /* 5. Answers given for another country. */
@@ -481,5 +636,11 @@ export function generateOpportunities(input: {
     })
   }
 
-  return out
+  /* Consumer-app captures are their own cohort: their tasks have their own keys and say so. */
+  const cohort: Cohort = input.cohort ?? "api"
+  return out.map((o) =>
+    cohort === "app"
+      ? { ...o, ruleKey: `app:${o.ruleKey}`, title: `Consumer apps · ${o.title}`, evidence: { ...o.evidence, cohort } }
+      : { ...o, evidence: { ...o.evidence, cohort } }
+  )
 }

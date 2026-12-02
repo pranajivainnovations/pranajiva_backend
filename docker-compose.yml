@@ -171,8 +171,10 @@ services:
       # lives on the service above.
     restart: unless-stopped
     healthcheck:
-      # test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://13.60.27.11:3000"]
-      test: ["CMD", "curl", "-f", "http://13.60.27.11:3000"]
+      # The image has wget but no curl, and Next.js listens on the container's
+      # hostname (not 127.0.0.1). The old check used curl against a previous
+      # server's IP and had never passed (11,089 failures by 2 Dec 2026).
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://$$HOSTNAME:3000/ || exit 1"]
       interval: 30s
       timeout: 10s
       retries: 3

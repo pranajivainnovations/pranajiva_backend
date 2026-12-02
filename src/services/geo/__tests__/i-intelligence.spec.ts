@@ -515,7 +515,11 @@ describe("opportunities on the database", () => {
     expect(pj07).toMatchObject({ targetKind: "existing", targetUrl: "https://pranajiva.in/shop/herbal-hair-cleanse-powder", priority: 1 })
     expect(pj07.evidence.answers[0].promptKey).toBe("PJ-07")
     expect(pj07.evidence.sources.map((s: any) => s.host)).toEqual(expect.arrayContaining(["amazon.in", "forestessentialsindia.com"]))
-    expect(list.find((o) => o.ruleKey === "marketplace:amazon.in")).toMatchObject({ gapType: "commercial_availability", targetKind: "external" })
+    /* opps-v2: one channel decision for all marketplaces, not one task each. */
+    const markets = list.find((o) => o.ruleKey === "marketplaces")!
+    expect(markets).toMatchObject({ gapType: "commercial_availability", targetKind: "external" })
+    expect(markets.evidence.sources.map((s: any) => s.host)).toContain("amazon.in")
+    expect(markets.evidence.cohort).toBe("api")
     await expect(decideOpportunity(pj, pj07.id, "rejected", "", BY)).rejects.toThrow(/Say why/)
     await decideOpportunity(pj, pj07.id, "approved", "Do it this month", BY)
     await db().query(`UPDATE seo.pages SET title = 'Renamed page' WHERE site_id = $1`, [pj])
@@ -523,6 +527,28 @@ describe("opportunities on the database", () => {
     expect(again.added).toBe(0)
     const after = (await opportunitiesView(pj)).opportunities.find((o) => o.id === pj07.id)!
     expect(after).toMatchObject({ status: "approved", title: pj07.title, decidedBy: BY })
+  })
+
+  it("opps-v2 keeps history: a proposed task from an older generator is logged before it is rewritten; a decided one is not touched", async () => {
+    await baseline()
+    await analyse(pj, null, BY)
+    await generate(pj, BY)
+    const list = (await opportunitiesView(pj)).opportunities
+    const decided = list[0]
+    await decideOpportunity(pj, decided.id, "approved", "Keep", BY)
+    /* Pretend every task was written by opps-v1, as on production before this release. */
+    await db().query(`UPDATE geo.opportunities SET generator_version = 'opps-v1', title = title || ' (v1)' WHERE site_id = $1`, [pj])
+    const again = await generate(pj, BY)
+    expect(again.superseded).toBe(list.length - 1)
+    const { rows: logged } = await db().query(`SELECT object_id, before FROM geo.review_log WHERE site_id = $1 AND object = 'opportunity' AND action = 'superseded'`, [pj])
+    expect(logged).toHaveLength(list.length - 1)
+    expect(logged.every((r) => r.before.generator_version === "opps-v1" && /\(v1\)$/.test(r.before.title))).toBe(true)
+    expect(logged.map((r) => r.object_id)).not.toContain(decided.id)
+    const after = (await opportunitiesView(pj)).opportunities
+    expect(after.find((o) => o.id === decided.id)!.title).toMatch(/\(v1\)$/)
+    expect(after.filter((o) => o.id !== decided.id).every((o) => !/\(v1\)$/.test(o.title))).toBe(true)
+    expect(again.consumerApps).toBe(0)
+    expect(after.every((o) => !o.ruleKey.startsWith("app:"))).toBe(true)
   })
 
   it("everything is site-scoped: another site sees nothing and cannot decide PranaJiva's tasks", async () => {

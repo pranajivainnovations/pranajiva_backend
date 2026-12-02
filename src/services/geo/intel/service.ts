@@ -8,9 +8,9 @@ import { unrelatedFor } from "../runner"
 import { normalizeDomain } from "../settings"
 import { GeoError, type RunConfig } from "../types"
 import { extractClaims, type ClaimRow, type Fact } from "./claims"
-import { discoverInSentences, discoverNames, domainHints, EXTRACTOR_VERSION, findEntity, MARKETPLACES, type MentionRow, type RosterEntry } from "./entities"
-import { generateOpportunities, GENERATOR_VERSION, type OppCitation } from "./opportunities"
-import { safeHref, suggestLabel, type SourceLabel } from "./sources"
+import { discoverInSentences, discoverNames, domainHints, EXTRACTOR_VERSION, findEntity, MARKETPLACES, suggestKind, type MentionRow, type RosterEntry } from "./entities"
+import { generateOpportunities, GENERATOR_VERSION, type Cohort, type OppCitation } from "./opportunities"
+import { brandForHost, safeHref, suggestLabel, type SourceLabel } from "./sources"
 
 /**
  * Stage 3 — intelligence on stored answers (rule-based; no provider is called, nothing is
@@ -581,7 +581,18 @@ export async function competitorsView(siteId: string, runId: string | null) {
       }
     }),
     discovered: [...discovered.values()]
-      .map((d) => ({ name: d.name, answers: d.answers.size, engines: [...d.engines].sort(), prompts: [...d.prompts].sort(), domainHints: [...d.hints], quotes: d.quotes, marketplace: d.marketplace, foundBy: [...d.methods].sort() }))
+      .map((d) => ({
+        name: d.name,
+        answers: d.answers.size,
+        engines: [...d.engines].sort(),
+        prompts: [...d.prompts].sort(),
+        domainHints: [...d.hints],
+        quotes: d.quotes,
+        marketplace: d.marketplace,
+        foundBy: [...d.methods].sort(),
+        /** Brand, marketplace, service or publisher — suggested from the name and how the answers describe it. */
+        suggestedKind: d.marketplace ? "marketplace" : (d.quotes.map((q) => suggestKind(d.name, q.quote)).find(Boolean) ?? null),
+      }))
       .sort((a, b) => b.answers - a.answers || a.name.localeCompare(b.name)),
     shares,
     meta: await competitorMeta(siteId),
@@ -695,7 +706,8 @@ export async function decideDiscovered(siteId: string, input: Record<string, unk
   const decision = String(input.decision ?? "")
   if (decision === "candidate") {
     const marketplace = MARKETPLACES.has(name.toLowerCase())
-    return saveCompetitor(siteId, { name, category: marketplace ? "marketplace" : input.category, evidence: text(input.note, 1000) || "Discovered in stored AI answers; not verified.", origin: "discovered" }, by)
+    const category = marketplace ? "marketplace" : CATEGORIES.includes(String(input.category)) ? input.category : null
+    return saveCompetitor(siteId, { name, category, evidence: text(input.note, 1000) || "Discovered in stored AI answers; not verified.", origin: "discovered" }, by)
   }
   if (decision === "reject") {
     const why = text(input.note, 500) || "Not a brand"
@@ -751,13 +763,23 @@ async function labelsFor(siteId: string) {
   const own = (site[0]?.d ?? []) as string[]
   const compDomains = list.filter((c) => c.status === "active" || c.status === "to_verify").flatMap((c) => c.domains)
   const manual = new Map<string, { label: SourceLabel; note: string | null }>(rows.map((r) => [r.host, r]))
+  /* Brand names a website may belong to: the competitor list (not rejected) and names discovered by the current rules. */
+  const rejected = new Set(list.filter((c) => c.status === "rejected").map((c) => c.name.toLowerCase()))
+  const { rows: disc } = await seoDb().query(
+    `SELECT DISTINCT m.name FROM geo.mentions m JOIN geo.analyses a ON a.id = m.analysis_id AND a.site_id = m.site_id
+      WHERE m.site_id = $1 AND m.entity_type = 'discovered' AND a.extractor_version = $2`,
+    [siteId, EXTRACTOR_VERSION]
+  )
+  const brandNames = [...list.filter((c) => c.status !== "rejected").map((c) => c.name), ...disc.map((d) => String(d.name)).filter((n) => !rejected.has(n.toLowerCase()) && !MARKETPLACES.has(n.toLowerCase()))]
   const competitorOf = (host: string) => list.find((c) => c.status !== "rejected" && c.domains.map(normalizeDomain).includes(normalizeDomain(host)))?.name ?? null
   return {
     labelOf: (host: string): { label: SourceLabel; set: boolean; note: string | null } => {
       const m = manual.get(host)
-      return m ? { label: m.label, set: true, note: m.note } : { label: suggestLabel(host, own, compDomains), set: false, note: null }
+      return m ? { label: m.label, set: true, note: m.note } : { label: suggestLabel(host, own, compDomains, brandNames), set: false, note: null }
     },
     competitorOf,
+    /** The brand a website belongs to: a verified domain first, else a match on the brand's name (a hint). */
+    brandOf: (host: string) => competitorOf(host) ?? brandForHost(host, brandNames),
   }
 }
 
@@ -937,6 +959,7 @@ export async function generate(siteId: string, by: string) {
   if (latest.some((l) => !l.analysisId)) throw new GeoError("Analyse the stored answers first (Competitors → Analyse stored answers).")
   const runIds = latest.map((l) => l.runId)
   const engineOf = new Map(latest.map((l) => [l.runId, l]))
+  const cohortOf = (runId: string): Cohort => (engineOf.get(runId)?.mode === "app" ? "app" : "api")
   const { rows: ans } = await seoDb().query(
     `SELECT r.id, r.run_id, r.provider, r.mode, r.answer, r.sources_status, p.key AS prompt_key, v.text AS prompt_text, p.category, v.branded,
             (SELECT e.entity FROM geo.effective_entity e WHERE e.request_id = r.id) AS entity,
@@ -948,8 +971,11 @@ export async function generate(siteId: string, by: string) {
       WHERE r.site_id = $1 AND r.run_id = ANY($2) AND r.state <> 'cancelled' AND COALESCE(LENGTH(r.answer), 0) > 0`,
     [siteId, runIds]
   )
-  const { labelOf } = await labelsFor(siteId)
-  const cites: OppCitation[] = (await citationsIn(siteId, runIds)).map((c) => ({ requestId: c.request_id, host: c.host, url: c.url, kind: c.kind, title: c.title, label: labelOf(c.host).label }))
+  const { labelOf, brandOf } = await labelsFor(siteId)
+  const cites: OppCitation[] = (await citationsIn(siteId, runIds)).map((c) => {
+    const label = labelOf(c.host).label
+    return { requestId: c.request_id, host: c.host, url: c.url, kind: c.kind, title: c.title, label, brand: label === "competitor" ? brandOf(c.host) : null }
+  })
   const { rows: mentions } = await seoDb().query(
     `SELECT request_id, name, kind, entity_type FROM geo.mentions WHERE site_id = $1 AND analysis_id = ANY($2)`,
     [siteId, latest.map((l) => l.analysisId)]
@@ -957,8 +983,15 @@ export async function generate(siteId: string, by: string) {
   const claims = (await claimsView(siteId, null)).claims.filter((c) => c.verdict !== "consistent" && c.verdict !== "not_a_claim")
   const { rows: pages } = await seoDb().query(`SELECT url, status, title, description, robots, in_sitemap, words FROM seo.pages WHERE site_id = $1`, [siteId])
   const { rows: site } = await seoDb().query(`SELECT base_url FROM seo.sites WHERE id = $1`, [siteId])
-  const opps = generateOpportunities({
-    answers: ans.map((a) => ({
+  /* The API baseline and consumer-app captures are separate measurements: each cohort's tasks are
+     worked out from its own answers, citations, mentions and claims only, and never combined. */
+  const cohortReqs = (c: Cohort) => new Set(ans.filter((a) => cohortOf(a.run_id) === c).map((a) => a.id as string))
+  const opps = (["api", "app"] as Cohort[]).flatMap((cohort) => {
+    const reqs = cohortReqs(cohort)
+    if (!reqs.size) return []
+    return generateOpportunities({
+    cohort,
+    answers: ans.filter((a) => reqs.has(a.id)).map((a) => ({
       requestId: a.id,
       runId: a.run_id,
       provider: engineOf.get(a.run_id)?.label ?? a.provider,
@@ -973,12 +1006,29 @@ export async function generate(siteId: string, by: string) {
       market: a.market,
       excerpt: String(a.answer).replace(/\s+/g, " ").trim(),
     })),
-    citations: cites,
-    mentions: mentions.map((m) => ({ requestId: m.request_id, name: m.name, kind: m.kind, entityType: m.entity_type })),
-    claims: claims.map((c) => ({ claimId: c.id, requestId: c.requestId, claimType: c.claimType, normalized: c.normalized, verdict: c.verdict, severity: c.severity, reason: c.reason, quote: c.quote })),
+    citations: cites.filter((c) => reqs.has(c.requestId)),
+    mentions: mentions.filter((m) => reqs.has(m.request_id)).map((m) => ({ requestId: m.request_id, name: m.name, kind: m.kind, entityType: m.entity_type })),
+    claims: claims.filter((c) => reqs.has(c.requestId)).map((c) => ({ claimId: c.id, requestId: c.requestId, claimType: c.claimType, normalized: c.normalized, verdict: c.verdict, severity: c.severity, reason: c.reason, quote: c.quote })),
     pages: pages.map((p) => ({ url: p.url, status: p.status, title: p.title, description: p.description, robots: p.robots, inSitemap: p.in_sitemap, words: p.words })),
     siteBase: String(site[0]?.base_url ?? "").replace(/\/$/, ""),
+    })
   })
+  /* A proposed task about to be rewritten keeps what it said: its previous version goes to the review log first. */
+  const { rows: before } = await seoDb().query(
+    `SELECT id, rule_key, generator_version, status, gap_type, target_kind, target_url, title, action, rationale, human_check, evidence, priority, prompt_keys, generated_at
+       FROM geo.opportunities WHERE site_id = $1 AND rule_key = ANY($2)`,
+    [siteId, opps.map((o) => o.ruleKey)]
+  )
+  const prior = new Map<string, any>(before.map((r) => [r.rule_key, r]))
+  let superseded = 0
+  for (const o of opps) {
+    const p = prior.get(o.ruleKey)
+    if (!p || p.status !== "proposed") continue
+    const changed = p.generator_version !== GENERATOR_VERSION || p.title !== o.title || p.action !== o.action || sha(p.evidence) !== sha(o.evidence)
+    if (!changed) continue
+    await log(siteId, "opportunity", p.id, "superseded", p, { generatorVersion: GENERATOR_VERSION }, null, by)
+    superseded++
+  }
   let added = 0
   let refreshed = 0
   for (const o of opps) {
@@ -1007,7 +1057,8 @@ export async function generate(siteId: string, by: string) {
     `UPDATE geo.opportunities SET current = FALSE WHERE site_id = $1 AND current AND NOT (rule_key = ANY($2))`,
     [siteId, opps.map((o) => o.ruleKey)]
   )
-  return { added, refreshed, noLongerFound: stale ?? 0, pagesChecked: pages.length }
+  const count = (c: Cohort) => opps.filter((o) => (o.evidence.cohort ?? "api") === c).length
+  return { added, refreshed, superseded, noLongerFound: stale ?? 0, pagesChecked: pages.length, baseline: count("api"), consumerApps: count("app") }
 }
 
 export async function opportunitiesView(siteId: string) {
