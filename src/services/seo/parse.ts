@@ -1,3 +1,5 @@
+import { createHash } from "crypto"
+
 /**
  * Reading what a crawler reads from a page's HTML: head tags, headings, words, links, images and
  * JSON-LD. Deliberately tolerant — a page we cannot fully parse still yields what it can.
@@ -19,6 +21,30 @@ export interface ParsedPage {
   jsonld: Array<Record<string, any>>
   /** JSON-LD blocks that did not parse. */
   jsonldInvalid: number
+  /** h1–h3 text in page order (at most 40, each at most 200 characters) — for topic matching (3C). */
+  headings: string[]
+  /** The main content's visible text (nav, header, footer, aside, scripts removed), at most 3,000 characters. */
+  excerpt: string
+  /** sha256 of the whole normalised main text: tells a real content change from a re-crawl (3E). */
+  contentSha256: string | null
+}
+
+export const EXCERPT_CHARS = 3000
+const MAX_HEADINGS = 40
+
+/** The page's main content: <main>, else <article>, else <body>; chrome (nav/header/footer/aside/forms) removed. */
+function mainText(html: string): string {
+  const pick = (tag: string) => html.match(new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*)</${tag}>`, "i"))?.[1]
+  const region = pick("main") ?? pick("article") ?? pick("body") ?? html
+  const text = region
+    .replace(/<(script|style|noscript|template|svg|nav|header|footer|aside|form)\b[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<br\s*\/?>|<\/(p|div|li|h[1-6]|tr|section)>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+  return decode(text)
+    .replace(/[ \t\f\v ]+/g, " ")
+    .replace(/\s*\n\s*/g, "\n")
+    .replace(/\n{2,}/g, "\n")
+    .trim()
 }
 
 const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", "#39": "'", nbsp: " " }
@@ -92,6 +118,11 @@ export function parsePage(html: string): ParsedPage {
 
   const links = tags(html, "a").map((t) => attrs(t).href).filter((h): h is string => Boolean(h))
   const imgs = tags(html, "img").map(attrs)
+  const headings = [...html.matchAll(/<h([1-3])\b[^>]*>([\s\S]*?)<\/h\1>/gi)]
+    .map((m) => decode(m[2].replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim().slice(0, 200))
+    .filter(Boolean)
+    .slice(0, MAX_HEADINGS)
+  const main = mainText(html)
 
   return {
     title: titleMatch ? decode(titleMatch[1]).replace(/\s+/g, " ").trim() : null,
@@ -105,6 +136,9 @@ export function parsePage(html: string): ParsedPage {
     images: imgs.length,
     jsonld,
     jsonldInvalid,
+    headings,
+    excerpt: main.slice(0, EXCERPT_CHARS),
+    contentSha256: main ? createHash("sha256").update(main.replace(/\s+/g, " ")).digest("hex") : null,
   }
 }
 

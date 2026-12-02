@@ -2,7 +2,9 @@ import type { MedusaRequest, MedusaResponse } from "@medusajs/medusa"
 
 import { isValidOpsServiceKey, OPS_SERVICE_KEY_HEADER } from "../../../services/baker-portal/ops-service-auth"
 import { connectorKeyStatus, removeConnectorKey, saveConnectorKey } from "../../../services/seo/connector-keys"
+import { ingestCrawlerBatch } from "../../../services/seo/crawlers"
 import { isMissingSchema, SeoError } from "../../../services/seo/db"
+import { setSearchSource, syncSource } from "../../../services/seo/search-data"
 import { queueContentChange, retryNow, scanNow, submitNow } from "../../../services/seo/indexnow"
 import { muteFinding, saveSite, setSiteEnabled, startRun, unmuteFinding } from "../../../services/seo/monitor"
 
@@ -21,6 +23,9 @@ import { muteFinding, saveSite, setSiteEnabled, startRun, unmuteFinding } from "
  *   connector_keys  { siteId }                  which reporting connectors have a key (last four only; never the key)
  *   connector_key_save   { siteId, connector, key }  seal and store a key after a free read-only check
  *   connector_key_delete { siteId, connector }
+ *   search_source   { siteId, source, enabled } turn the daily Google/Bing import on or off
+ *   search_sync     { siteId, source }          import now (read-only calls)
+ *   crawler_ingest  { site, collector, batch, stats }  daily crawler aggregates from ops/crawler-collector (no opsUserId)
  */
 
 const UUID = /^[0-9a-f-]{36}$/i
@@ -32,7 +37,8 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
   }
   const body = (req.body ?? {}) as Record<string, any>
   const opsUserId = String(body.opsUserId ?? "")
-  if (!UUID.test(opsUserId)) {
+  /* The crawler collector is a server process, not a person: it alone sends no opsUserId (the service key is still required). */
+  if (body.action !== "crawler_ingest" && !UUID.test(opsUserId)) {
     res.status(400).json({ error: "opsUserId is required." })
     return
   }
@@ -79,6 +85,15 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
         return
       case "connector_key_save":
         res.json(await saveConnectorKey(siteId(), body.connector, body.key, opsUserId))
+        return
+      case "crawler_ingest":
+        res.json(await ingestCrawlerBatch(body.site, body.collector, body.batch, body.stats))
+        return
+      case "search_source":
+        res.json(await setSearchSource(siteId(), body.source, body.enabled, opsUserId))
+        return
+      case "search_sync":
+        res.json(await syncSource(siteId(), body.source === "bing" ? "bing" : "google", "manual", opsUserId))
         return
       case "connector_key_delete":
         await removeConnectorKey(siteId(), body.connector, opsUserId)

@@ -74,6 +74,9 @@ export interface PageSnapshot {
   schemaTypes: string[]
   inlinks: number
   loadMs: number
+  headings: string[]
+  excerpt: string | null
+  contentSha256: string | null
 }
 
 export interface AuditResult {
@@ -723,6 +726,9 @@ export async function auditSite(site: SiteInput): Promise<AuditResult> {
     schemaTypes: Array.from(new Set((c.parsed?.jsonld ?? []).flatMap(typesOf))),
     inlinks: inlinkCount(c.url),
     loadMs: c.fetched.ms,
+    headings: c.parsed?.headings ?? [],
+    excerpt: c.parsed?.excerpt || null,
+    contentSha256: c.parsed?.contentSha256 ?? null,
   }))
 
   return {

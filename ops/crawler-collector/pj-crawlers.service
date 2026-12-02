@@ -1,0 +1,20 @@
+# For review — not installed. Runs the collector once; started by pj-crawlers.timer.
+[Unit]
+Description=PranaJiva AI crawler collector (read-only nginx log summary)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=pjcrawl
+Group=pjcrawl
+SupplementaryGroups=adm
+ExecStart=/usr/bin/python3 /usr/local/lib/pj-crawlers/collector.py --send
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/var/log/nginx /etc/pj-crawlers
+ReadWritePaths=/var/lib/pj-crawlers
+TimeoutStartSec=300

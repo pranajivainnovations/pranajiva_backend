@@ -1,0 +1,11 @@
+# For review — not installed. Hourly, at a random minute, so it never lines up with other jobs.
+[Unit]
+Description=Run the PranaJiva AI crawler collector hourly
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=900
+Persistent=true
+
+[Install]
+WantedBy=timers.target
