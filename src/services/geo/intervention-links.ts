@@ -13,11 +13,13 @@ import { GeoError } from "./types"
  *   board      a Team Board task (created on the Board or an existing one linked; its assignee, due
  *              date and done state are read live from the Board)
  *   website    a commit, pull request or issue for code-owned pages (About, rituals, corporate)
+ *   presence   an entry of the external presence register (5D: the listing, profile or mention the
+ *              outside work is about; its verification stays in the register)
  *
  * Linking or unlinking is recorded in the improvement's history.
  */
 
-export const REF_KINDS = ["research", "cms", "catalogue", "board", "website"] as const
+export const REF_KINDS = ["research", "cms", "catalogue", "board", "website", "presence"] as const
 export type RefKind = (typeof REF_KINDS)[number]
 
 const text = (v: unknown, max: number) => String(v ?? "").trim().slice(0, max)
@@ -59,6 +61,30 @@ export async function cmsLookup(siteId: string, by: { id?: string; slug?: string
     title: String(d.title ?? d.name ?? d.slug ?? d._id).slice(0, 200),
     rev: String(d._rev),
     updatedAt: String(d._updatedAt),
+    url: d.slug && CMS_PATHS[d._type] ? `${base}${CMS_PATHS[d._type]}${d.slug}` : null,
+  }))
+}
+
+/** Every published CMS document of the content types (articles, remedies, practices), newest first — same public read API, never drafts. */
+export async function cmsList(siteId: string, fetcher?: typeof fetch, limit = 300) {
+  const s = await site(siteId)
+  if (s.cms?.provider !== "sanity" || !s.cms.projectId) throw new GeoError("No Knowledge CMS is set up for this site.")
+  const types = ["article", "remedy", "practice"]
+  const query = `*[_type in $types && defined(slug.current) && !(_id in path("drafts.**"))] | order(_updatedAt desc)[0...${Math.min(Math.max(limit, 1), 500)}]{_id,_type,_rev,_updatedAt,"slug":slug.current,title,name,publishedAt,language}`
+  const params = new URLSearchParams({ query, $types: JSON.stringify(types) })
+  const res = await (fetcher ?? fetch)(`https://${s.cms.projectId}.apicdn.sanity.io/v2024-10-01/data/query/${s.cms.dataset ?? "production"}?${params}`)
+  const j: any = await res.json().catch(() => null)
+  if (!res.ok || !Array.isArray(j?.result)) throw new GeoError(`The CMS did not answer (${res.status}).`)
+  const base = normalizeUrl(s.base_url)!.url
+  return (j.result as any[]).map((d) => ({
+    id: String(d._id),
+    type: String(d._type),
+    slug: d.slug ? String(d.slug) : null,
+    title: String(d.title ?? d.name ?? d.slug ?? d._id).slice(0, 200),
+    rev: String(d._rev),
+    updatedAt: String(d._updatedAt),
+    publishedAt: d.publishedAt ? String(d.publishedAt) : null,
+    language: d.language ? String(d.language).slice(0, 8) : null,
     url: d.slug && CMS_PATHS[d._type] ? `${base}${CMS_PATHS[d._type]}${d.slug}` : null,
   }))
 }
@@ -163,6 +189,13 @@ async function resolve(siteId: string, kind: RefKind, input: Record<string, unkn
       if (!t.isTask) throw new GeoError("That Team Board message is not a task.")
       return { key: t.id, title: t.body }
     }
+    case "presence": {
+      const id = text(input.id, 64)
+      if (!/^[0-9a-f-]{36}$/i.test(id)) throw new GeoError("Choose a register entry.")
+      const { rows } = await seoDb().query(`SELECT id, display_name, channel, status FROM geo.presences WHERE id = $1 AND site_id = $2`, [id, siteId])
+      if (!rows[0]) throw new GeoError("That register entry is not on this site.")
+      return { key: rows[0].id, title: rows[0].display_name, channel: rows[0].channel, statusAtLink: rows[0].status }
+    }
     case "website": {
       const k = text(input.refKind, 10)
       if (!["commit", "pr", "issue", "note"].includes(k)) throw new GeoError("Choose commit, pull request, issue or note.")
@@ -189,6 +222,12 @@ export async function refsView(siteId: string, interventionId: string, fetcher?:
   )
   out.catalogue = await Promise.all((refs.catalogue ?? []).map(async (r) => ({ ...r, live: (await catalogueLookup(siteId, { id: r.key })) ?? { missing: true } })))
   out.board = await Promise.all((refs.board ?? []).map(async (r) => ({ ...r, live: (await boardTask(r.key)) ?? { missing: true } })))
+  out.presence = await Promise.all(
+    (refs.presence ?? []).map(async (r) => {
+      const { rows: p } = await seoDb().query(`SELECT display_name, status, last_verified_at FROM geo.presences WHERE id = $1 AND site_id = $2`, [r.key, siteId])
+      return { ...r, live: p[0] ? { title: p[0].display_name, status: p[0].status, lastVerifiedAt: p[0].last_verified_at ? new Date(p[0].last_verified_at).toISOString() : null } : { missing: true } }
+    })
+  )
   /* Suggestions from the pages themselves: a /shop/ page is a product, a /knowledge/ page a CMS document. */
   const suggestions: Array<{ kind: RefKind; label: string; input: Record<string, string> }> = []
   for (const t of rows[0].targets as string[]) {

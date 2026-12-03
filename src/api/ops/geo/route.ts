@@ -8,6 +8,8 @@ import { createRun, planRun, type RunPurpose } from "../../../services/geo/plan"
 import { addPrompt, addVersion, setPromptActive } from "../../../services/geo/questions"
 import { cancelRun, runGeo } from "../../../services/geo/runner"
 import { sourceDetail, sourceReview } from "../../../services/geo/source-review"
+import { distributionView, linkAsset, unlinkAsset } from "../../../services/geo/distribution"
+import { addExternalStep, confirmExternal, externalProposals, externalSteps } from "../../../services/geo/external-work"
 import { addConnected, checkPresence, correctPresence, createPresence, exportCsv, importCsv, presenceDetail, presenceView, previewCsv, setPresenceStatus, updatePresence } from "../../../services/geo/presence"
 import { listExtractions, previewExtraction, runExtractions, saveAiSettings, startExtraction } from "../../../services/geo/intel/ai-extract"
 import {
@@ -95,6 +97,13 @@ import { isMissingSchema } from "../../../services/seo/db"
  *   presence_csv_preview  { siteId, csv }                            validate and de-duplicate; adds nothing
  *   presence_csv_import   { siteId, csv, digest }                    add exactly the previewed rows, as proposed
  *   presence_csv_export   { siteId }
+ *   distribution          { siteId }                                 5C: published content, its links, per-platform state, suggestions
+ *   asset_link            { siteId, assetKind, assetKey, targetKind, targetKey, targetLabel?, handle?, note? }
+ *   asset_unlink          { siteId, linkId, note? }                  the link is kept, stamped as removed
+ *   external_proposals    { siteId }                                 5D: the Sprint 5 groups split for an owner to confirm
+ *   external_confirm      { siteId, key, audience, signal, channel?, title?, plan?, opportunityIds?, ownerId?, targetDate?, priority? }
+ *   external_steps        { siteId, interventionId }
+ *   external_step         { siteId, interventionId, step, at?, organisation?, evidenceUrl?, presenceId?, dueOn?, note }
  *   facts           { siteId }                                       facts, snapshots
  *   fact_save       { siteId, key, type, label, value, status, scope?, keywords?, sourceUrl?, sourceNote?, asOf? }
  *   facts_import    { siteId }                                       products, prices, shipping from the site's own feed
@@ -325,6 +334,27 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
         res.json({ csv: exportCsv(v.entries) })
         return
       }
+      case "distribution":
+        res.json(await distributionView(id("siteId", "siteId")))
+        return
+      case "asset_link":
+        res.json(await linkAsset(id("siteId", "siteId"), body, opsUserId))
+        return
+      case "asset_unlink":
+        res.json(await unlinkAsset(id("siteId", "siteId"), body.linkId, body.note, opsUserId))
+        return
+      case "external_proposals":
+        res.json(await externalProposals(id("siteId", "siteId")))
+        return
+      case "external_confirm":
+        res.json(await confirmExternal(id("siteId", "siteId"), body, opsUserId))
+        return
+      case "external_steps":
+        res.json(await externalSteps(id("siteId", "siteId"), id("interventionId", "The improvement")))
+        return
+      case "external_step":
+        res.json(await addExternalStep(id("siteId", "siteId"), id("interventionId", "The improvement"), body, opsUserId))
+        return
       case "facts":
         res.json(await factsView(id("siteId", "siteId")))
         return

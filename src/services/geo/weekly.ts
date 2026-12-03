@@ -5,6 +5,8 @@ import { freshnessView } from "../seo/freshness"
 import { googleCredentials, searchSettings } from "../seo/search-data"
 import { seoDb } from "../seo/db"
 import { alertsView } from "./alerts"
+import { externalAuthority } from "./authority-report"
+import { isNavigation } from "./intel/sources"
 import { improvementsDigest } from "./intervention-impact"
 import { claimsView, coverageView, opportunitiesView } from "./intel/service"
 import { resolvedSlots } from "./observations"
@@ -19,7 +21,8 @@ import { GeoError } from "./types"
  * a reason and never overwrite an earlier one.
  */
 
-export const WEEKLY_VERSION = "weekly-v1"
+/* v2 (Sprint 5E): External Authority section; new/lost sources leave out map and search links, as Sources does. */
+export const WEEKLY_VERSION = "weekly-v2"
 
 const canonical = (v: unknown): string =>
   Array.isArray(v) ? `[${v.map(canonical).join(",")}]` : v && typeof v === "object" ? `{${Object.keys(v as object).sort().map((k) => `${JSON.stringify(k)}:${canonical((v as any)[k])}`).join(",")}}` : JSON.stringify(v ?? null)
@@ -28,8 +31,8 @@ const sha = (v: unknown) => createHash("sha256").update(canonical(v)).digest("he
 async function citedHosts(siteId: string, runId: string): Promise<Set<string>> {
   const { answerIds } = await resolvedSlots(siteId, runId)
   if (!answerIds.length) return new Set()
-  const { rows } = await seoDb().query(`SELECT DISTINCT host FROM geo.citations WHERE site_id = $1 AND request_id = ANY($2) AND kind = 'inline'`, [siteId, answerIds])
-  return new Set(rows.map((r) => r.host))
+  const { rows } = await seoDb().query(`SELECT host, url FROM geo.citations WHERE site_id = $1 AND request_id = ANY($2) AND kind = 'inline'`, [siteId, answerIds])
+  return new Set(rows.filter((r) => !isNavigation(String(r.url ?? ""))).map((r) => r.host))
 }
 
 async function searchWeek(siteId: string) {
@@ -177,6 +180,7 @@ export async function weeklyReport(siteId: string, now = new Date()) {
     alerts: alerts.settings.enabled ? alerts.alerts.filter((a) => a.status !== "resolved").map((a) => ({ severity: a.severity, title: a.title, status: a.status })) : null,
     alertPreview: alerts.preview?.map((a) => ({ severity: a.severity, title: a.title })) ?? null,
     improvements: await improvementsDigest(siteId, now),
+    externalAuthority: await externalAuthority(siteId, now),
     connections: await searchConnections(siteId),
     blockers: await blockers(siteId),
   }

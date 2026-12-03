@@ -129,7 +129,13 @@ function cleanBrief(v: unknown, fallback: Brief | Record<string, unknown>): Reco
     ...(strs(b.checklist, 20) ? { checklist: strs(b.checklist, 20) } : {}),
     ...(strs(b.metrics, 12) ? { metrics: strs(b.metrics, 12) } : {}),
     ...(b.coverageNote !== undefined ? { coverageNote: text(b.coverageNote, 1000) } : {}),
+    ...(b.external && typeof b.external === "object" ? { external: cleanExternal(b.external as Record<string, unknown>) } : {}),
   }
+}
+
+/** 5D — outside work: which channel, who it is useful to, and the signal that would show it happened. Plain text only. */
+function cleanExternal(e: Record<string, unknown>) {
+  return { channel: text(e.channel, 120), audience: text(e.audience, 600), signal: text(e.signal, 600), hosts: Array.isArray(e.hosts) ? e.hosts.map((h) => text(h, 120)).filter(Boolean).slice(0, 20) : [] }
 }
 
 async function defaultBrief(siteId: string, actionType: ActionType, promptKeys: string[], oppIds: string[]) {
@@ -341,6 +347,12 @@ export async function setStatus(siteId: string, id: string, input: Record<string
     if (!["kept", "extended", "revisit", "rolled_back", "withdrawn"].includes(decision)) throw new GeoError("Choose the decision: keep, extend, revisit, rolled back or withdrawn.")
     Object.assign(patch, { close_decision: decision })
     after = { closeDecision: decision }
+  }
+  if (to === "verified" && (cur.action_type === "external_authority" || cur.action_type === "marketplace")) {
+    /* 5D — outside work is verified only by genuine public evidence: a linked register entry that a person verified. */
+    const ids = ((cur.refs?.presence ?? []) as Array<{ key: string }>).map((r) => r.key)
+    const { rows: ok } = ids.length ? await seoDb().query(`SELECT 1 FROM geo.presences WHERE site_id = $1 AND id = ANY($2::uuid[]) AND status = 'verified' LIMIT 1`, [siteId, ids]) : { rows: [] as any[] }
+    if (!ok[0]) throw new GeoError("Link the published listing, profile or mention from the register, and verify it there, before marking this verified. An invitation or a reply is not a published result.")
   }
   if (to === "verified") {
     /* The automatic checks run first; a failing check needs the person to confirm, with a reason, that it is wrong. */
