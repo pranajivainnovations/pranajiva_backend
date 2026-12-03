@@ -671,7 +671,13 @@ export async function auditGa4(siteId: string, by: string, opts: { fetcher?: Fet
           fetcher,
           sleep
         )
-        const bad = [...(c?.dimensionCompatibilities ?? []), ...(c?.metricCompatibilities ?? [])].map((x: any) => x?.dimensionMetadata?.apiName ?? x?.metricMetadata?.apiName).filter(Boolean)
+        /* The answer lists every field that could NOT be added to this request — most of GA4. Only a
+           field the report itself asks for, marked INCOMPATIBLE, makes the report unusable. */
+        const ours = new Set([...def.dims, ...def.metrics])
+        const bad = [...(c?.dimensionCompatibilities ?? []), ...(c?.metricCompatibilities ?? [])]
+          .filter((x: any) => x?.compatibility === "INCOMPATIBLE")
+          .map((x: any) => x?.dimensionMetadata?.apiName ?? x?.metricMetadata?.apiName)
+          .filter((n: unknown): n is string => typeof n === "string" && ours.has(n))
         if (bad.length) incompatible.push(`${name}: ${bad.join(", ")}`)
       }
       add("compatibility", incompatible.length === 0, incompatible.length ? `Incompatible: ${incompatible.join("; ")}` : `All ${Object.keys(REPORTS).length} report definitions are compatible.`)

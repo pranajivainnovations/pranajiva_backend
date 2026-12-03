@@ -21,7 +21,7 @@ let cf: string
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 })
 
 /* What the fake property does; each test sets what it needs. */
-const st = { deny: false, r429: 0, currency: "INR", other: false, thr: false, lead: 0, bump: 0 }
+const st = { deny: false, r429: 0, currency: "INR", other: false, thr: false, lead: 0, bump: 0, badCompat: false }
 let calls: Array<{ url: string; method: string; body: any }> = []
 const NOW = new Date("2026-12-03T02:10:00Z") /* 07:40 IST: today 3 Dec, last complete day 2 Dec */
 
@@ -97,7 +97,14 @@ const ga = (async (url: string, init?: any) => {
   }
   if (url.endsWith("/dataStreams")) return json({ dataStreams: [{ name: `properties/${PROP}/dataStreams/${STREAM}`, displayName: "Web", webStreamData: { measurementId: "G-ABC123XYZ", defaultUri: "https://pranajiva.in" } }] })
   if (url.includes("analyticsadmin")) return json({ displayName: "PranaJiva", timeZone: "Asia/Kolkata", currencyCode: st.currency })
-  if (url.endsWith(":checkCompatibility")) return json({})
+  if (url.endsWith(":checkCompatibility")) {
+    /* Like the real API: a long list of OTHER fields that cannot be added, which is not a problem. */
+    const other = (n: string, kind: "dimension" | "metric") => ({ [`${kind}Metadata`]: { apiName: n }, compatibility: "INCOMPATIBLE" })
+    return json({
+      dimensionCompatibilities: [other("campaignId", "dimension"), other("itemBrand", "dimension"), ...(st.badCompat ? [other("landingPage", "dimension")] : [])],
+      metricCompatibilities: [other("advertiserAdCost", "metric"), other("cohortActiveUsers", "metric")],
+    })
+  }
   /* runReport */
   const dims = (body.dimensions ?? []).map((d: any) => d.name)
   if (dims.join(",") === "date,sessionDefaultChannelGroup" && st.r429 > 0) {
@@ -147,7 +154,7 @@ beforeEach(async () => {
   await db().query(`DELETE FROM seo.pages WHERE site_id = $1`, [pj])
   await db().query(`INSERT INTO seo.pages (site_id, url, status, in_sitemap) VALUES ($1, 'https://pranajiva.in/', 200, TRUE), ($1, 'https://pranajiva.in/knowledge/tulsi', 200, TRUE)`, [pj])
   await db().query(`TRUNCATE orders.orders`)
-  Object.assign(st, { deny: false, r429: 0, currency: "INR", other: false, thr: false, lead: 0, bump: 0 })
+  Object.assign(st, { deny: false, r429: 0, currency: "INR", other: false, thr: false, lead: 0, bump: 0, badCompat: false })
   calls = []
   slept = []
 })
@@ -172,6 +179,18 @@ describe("6A connection", () => {
     expect(a.checks.find((c) => c.key === "access")?.detail).toMatch(/Viewer role/)
     expect((await ga4Status(pj, NOW)).state).toBe("no_access")
     await expect(setGa4Enabled(pj, true, BY)).rejects.toThrow(/passing check/)
+  })
+
+  it("compatibility flags only a field our own reports ask for, not GA4's list of other fields", async () => {
+    await saveGa4Settings(pj, { propertyId: PROP, streamId: STREAM }, BY)
+    let c = (await auditGa4(pj, BY, opts())).checks.find((x) => x.key === "compatibility")
+    expect(c).toMatchObject({ ok: true })
+    expect(c?.detail).not.toMatch(/campaignId|advertiserAdCost/)
+    st.badCompat = true
+    c = (await auditGa4(pj, BY, opts())).checks.find((x) => x.key === "compatibility")
+    expect(c?.ok).toBe(false)
+    expect(c?.detail).toMatch(/landingPage/)
+    expect(c?.detail).not.toMatch(/campaignId/)
   })
 
   it("the check verifies stream, host, events and purchase IDs with read-only calls; IDs are counted, never kept", async () => {
