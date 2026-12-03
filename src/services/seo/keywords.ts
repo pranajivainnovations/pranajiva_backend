@@ -577,7 +577,10 @@ export interface DiscoverOptions {
   language?: Language | ""
   intent?: Intent | ""
   days?: number
+  /** Shown per source category, so planned and suggested ideas are never crowded out by observed queries. */
   max?: number
+  /** Internal (weekly report): return every candidate, untrimmed. Not reachable from the route. */
+  all?: boolean
   now?: Date
 }
 
@@ -752,7 +755,7 @@ export async function discover(siteId: string, opts: DiscoverOptions = {}) {
     thresholds: THRESHOLDS,
     days,
     total: list.length,
-    candidates: list.slice(0, max),
+    candidates: opts.all ? list : list.filter((c, i, l) => l.slice(0, i).filter((x) => x.source === c.source).length < max),
     notes: [
       ...notes,
       "Proposed only: nothing is published, edited, tasked or changed on the site.",
@@ -1198,7 +1201,7 @@ export async function keywordWeek(siteId: string, now: Date = new Date()) {
       watchMoves: rows.filter((r) => r.watch && (r.status === "rising" || r.status === "falling")).map((r) => ({ query: r.queries[0], status: r.status, impressions: r.impressions, previous: r.previous?.impressions ?? null })),
     })
   }
-  const d = await discover(siteId, { days: 28, max: 200, now })
+  const d = await discover(siteId, { days: 28, all: true, now })
   const open = d.candidates.filter((c) => !c.review && c.source.startsWith("observed"))
   const seasonal = d.candidates.filter((c) => c.key.startsWith("owner_supplied:calendar:"))
   const map = await contentMap(siteId)

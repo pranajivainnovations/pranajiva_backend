@@ -288,6 +288,25 @@ describe("6F seasonal calendar (PranaJiva Ritucharya 2027)", () => {
     expect(w.seasonalAhead[0].ideas).toBeGreaterThan(0)
     expect(w.openCandidates).toBe(0) /* calendar ideas are not "observed" candidates */
   })
+
+  it("many observed queries never crowd out the planned ideas; the weekly count is not capped by the display limit", async () => {
+    /* Production on 4 Dec 2026: 291 candidates, the first 60 all observed, so no seasonal idea was shown. */
+    await totals("google", "2026-10-06", "2026-11-30")
+    for (let i = 0; i < 12; i++) await metric("google", "2026-11-20", "query", "", `herbal powder number ${i} for skin`, 0, 20 + i, 12)
+    const now = new Date("2026-12-03T06:00:00Z")
+    const d = await discover(pj, { now, max: 5 })
+    const shown = (s: string) => d.candidates.filter((c) => c.source === s).length
+    expect(d.total).toBeGreaterThan(d.candidates.length)
+    expect(shown("observed_search")).toBe(5)
+    expect(shown("owner_supplied")).toBe(5)
+    expect(d.candidates.filter((c) => c.key.startsWith("owner_supplied:calendar:")).every((c) => c.observed === null && !c.engine)).toBe(true)
+    const all = await discover(pj, { now, all: true })
+    const w = await keywordWeek(pj, now)
+    expect(w.openCandidates).toBe(all.candidates.filter((c) => c.source.startsWith("observed") && !c.review).length)
+    expect(w.openCandidates).toBeGreaterThan(5)
+    expect(w.seasonalAhead.every((m) => m.ideas > 0 && m.undecided === m.ideas)).toBe(true)
+    expect(w.reviewCandidates.every((c) => !c.kind.startsWith("seasonal"))).toBe(true)
+  })
 })
 
 describe("6F content enhancements", () => {
