@@ -34,6 +34,7 @@ import { getTrendSnapshot, listTrendSnapshots, snapshotTrends, trendsView } from
 import { closeSet, createValidationSet, labelItem, listValidationSets, validationReport } from "../../../services/geo/validation"
 import { alertsView, saveAlertSettings, setAlertStatus } from "../../../services/geo/alerts"
 import { listWeeklySnapshots, snapshotWeekly, weeklyReport } from "../../../services/geo/weekly"
+import { createIntervention, interventionDetail, interventionsView, refreshBaseline, setStatus as setInterventionStatus, updateDetails, updateScope } from "../../../services/geo/interventions"
 import { GeoError } from "../../../services/geo/types"
 import { isMissingSchema } from "../../../services/seo/db"
 
@@ -90,6 +91,13 @@ import { isMissingSchema } from "../../../services/seo/db"
  *   alerts          { siteId }                                       alerts, settings, and a live preview while off
  *   alert_settings  { siteId, enabled?, thresholds? }
  *   alert_status    { siteId, alertId, status, note? }               acknowledge or resolve
+ *   interventions          { siteId }                                     the improvements register (Sprint 4)
+ *   intervention           { siteId, interventionId }                     one, with links, history and frozen evidence
+ *   intervention_create    { siteId, title, actionType, priority, targets, opportunityIds, plan, expectedOutcome, ownerId, targetDate }
+ *   intervention_details   { siteId, interventionId, title?, plan?, expectedOutcome?, ownerId?, targetDate?, priority?, note? }
+ *   intervention_scope     { siteId, interventionId, actionType?, targets?, link?, unlink?, note? }  (reason needed once approved)
+ *   intervention_status    { siteId, interventionId, status, note?, implementedAt?, changeSummary?, revision?, affectedUrls?, reopen?, rollback? }
+ *   intervention_baseline  { siteId, interventionId, reason }               freeze a fresh baseline before the change
  *
  *   Optional paid AI extraction (off by default; its own caps, counted inside the monthly cap):
  *   ai_settings     { siteId, enabled, model, monthlyCapUsd, runCapUsd, maxOutputTokens }
@@ -285,6 +293,27 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
         return
       case "weekly_snapshots":
         res.json({ snapshots: await listWeeklySnapshots(id("siteId", "siteId")) })
+        return
+      case "interventions":
+        res.json(await interventionsView(id("siteId", "siteId")))
+        return
+      case "intervention":
+        res.json(await interventionDetail(id("siteId", "siteId"), id("interventionId", "The improvement")))
+        return
+      case "intervention_create":
+        res.json(await createIntervention(id("siteId", "siteId"), body, opsUserId))
+        return
+      case "intervention_details":
+        res.json(await updateDetails(id("siteId", "siteId"), id("interventionId", "The improvement"), body, opsUserId))
+        return
+      case "intervention_scope":
+        res.json(await updateScope(id("siteId", "siteId"), id("interventionId", "The improvement"), body, opsUserId))
+        return
+      case "intervention_status":
+        res.json(await setInterventionStatus(id("siteId", "siteId"), id("interventionId", "The improvement"), body, opsUserId))
+        return
+      case "intervention_baseline":
+        res.json(await refreshBaseline(id("siteId", "siteId"), id("interventionId", "The improvement"), body.reason, opsUserId))
         return
       case "alerts":
         res.json(await alertsView(id("siteId", "siteId")))
