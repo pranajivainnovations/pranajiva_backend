@@ -27,6 +27,7 @@ import { GEO_QUERIES_SQL } from "./intel/queries-sql"
 import { SEO_CONNECTORS_SQL } from "../seo/connectors-sql"
 import { SEO_SEARCH_SQL } from "../seo/search-sql"
 import { SEO_GA4_SQL } from "../seo/ga4-sql"
+import { KEYWORDS_SQL } from "../seo/keywords-sql"
 import { SEO_PAGE_CONTENT_SQL } from "../seo/page-content-sql"
 import { SEO_CRAWLERS_SQL } from "../seo/crawlers-sql"
 import { SEO_FRESHNESS_SQL } from "../seo/freshness-sql"
@@ -83,12 +84,13 @@ export async function rebuild(): Promise<void> {
   await db().query(GEO_AUTHORITY_SQL)
   await db().query(GEO_READINESS_SQL)
   await db().query(SEO_GA4_SQL)
+  await db().query(KEYWORDS_SQL)
 }
 
 /** Between tests: empty the measurements, keep the seeded questions as they were. */
 export async function reset(geo: Record<string, unknown> = {}): Promise<void> {
   await db().query(
-    `TRUNCATE geo.readiness_events, geo.readiness_items, geo.asset_links, geo.presence_observations, geo.presences, geo.intervention_snapshots, geo.intervention_events, geo.intervention_opportunities, geo.interventions, geo.alerts, geo.search_queries, geo.opportunity_evidence, geo.validation_labels, geo.validation_sets, geo.report_snapshots, geo.schedule_dispatches, geo.schedules, geo.extraction_items, geo.extractions, geo.review_log, geo.opportunities, geo.source_labels, geo.claim_reviews, geo.claims, geo.mentions, geo.analyses, geo.fact_snapshots, geo.facts, geo.rosters,
+    `TRUNCATE geo.keyword_events, geo.keyword_aliases, geo.keyword_reviews, geo.keyword_clusters, geo.keyword_demand, geo.keyword_watch, geo.readiness_events, geo.readiness_items, geo.asset_links, geo.presence_observations, geo.presences, geo.intervention_snapshots, geo.intervention_events, geo.intervention_opportunities, geo.interventions, geo.alerts, geo.search_queries, geo.opportunity_evidence, geo.validation_labels, geo.validation_sets, geo.report_snapshots, geo.schedule_dispatches, geo.schedules, geo.extraction_items, geo.extractions, geo.review_log, geo.opportunities, geo.source_labels, geo.claim_reviews, geo.claims, geo.mentions, geo.analyses, geo.fact_snapshots, geo.facts, geo.rosters,
               geo.reconciliations, geo.cost_revisions, geo.entity_verdicts, geo.attachments, geo.corrections, geo.citations, geo.requests, geo.runs,
               geo.prompt_versions, geo.prompts, geo.competitors, geo.provider_keys, geo.provider_key_events`
   )

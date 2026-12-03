@@ -108,12 +108,22 @@ async function execute(site: SiteRow, runId: string): Promise<void> {
         )
       }
       await client.query(`DELETE FROM seo.pages WHERE site_id = $1`, [site.id])
+      /* 6F: the same crawl's internal links, replaced like the pages (one row per page, target and anchor). */
+      await client.query(`DELETE FROM seo.page_links WHERE site_id = $1`, [site.id])
       for (const p of result.pages) {
         await client.query(
           `INSERT INTO seo.pages (site_id, url, status, in_sitemap, title, description, canonical, robots, h1_count, words, schema_types, inlinks, load_ms, headings, text_excerpt, content_sha256, declared_modified, declared_published)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) ON CONFLICT (site_id, url) DO NOTHING`,
           [site.id, p.url, p.status, p.inSitemap, p.title, p.description, p.canonical, p.robots, p.h1Count, p.words, p.schemaTypes, p.inlinks, p.loadMs, p.headings, p.excerpt, p.contentSha256, p.declaredModified, p.declaredPublished]
         )
+        const links = p.outlinks ?? []
+        for (let i = 0; i < links.length; i += 200) {
+          const chunk = links.slice(i, i + 200)
+          await client.query(
+            `INSERT INTO seo.page_links (site_id, from_url, to_url, anchor) SELECT $1, $2, t, a FROM unnest($3::text[], $4::text[]) AS x(t, a) ON CONFLICT DO NOTHING`,
+            [site.id, p.url, chunk.map((l) => l.to), chunk.map((l) => l.anchor)]
+          )
+        }
         /* When each page's content was first and last seen as it is now (a re-crawl of the same text is not a change). */
         if (p.contentSha256)
           await client.query(

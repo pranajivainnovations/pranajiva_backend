@@ -4,7 +4,8 @@ import { resolveConnectorKey } from "../seo/connector-keys"
 import { freshnessView } from "../seo/freshness"
 import { googleCredentials, searchSettings } from "../seo/search-data"
 import { acquisitionView, conversionsView, reconciliationView } from "../seo/business"
-import { seoDb } from "../seo/db"
+import { isMissingSchema, seoDb } from "../seo/db"
+import { keywordWeek } from "../seo/keywords"
 import { ga4Status } from "../seo/ga4"
 import { alertsView } from "./alerts"
 import { externalAuthority } from "./authority-report"
@@ -27,7 +28,7 @@ import { GeoError } from "./types"
 /* v2 (Sprint 5E): External Authority section; new/lost sources leave out map and search links, as Sources does.
    v3: Readiness section (summary, new unresolved and overdue dependencies).
    v4 (Sprint 6E): Business Impact section (GA4 last 7 complete days, OPS orders, reconciliation). */
-export const WEEKLY_VERSION = "weekly-v4"
+export const WEEKLY_VERSION = "weekly-v5"
 
 const canonical = (v: unknown): string =>
   Array.isArray(v) ? `[${v.map(canonical).join(",")}]` : v && typeof v === "object" ? `{${Object.keys(v as object).sort().map((k) => `${JSON.stringify(k)}:${canonical((v as any)[k])}`).join(",")}}` : JSON.stringify(v ?? null)
@@ -236,6 +237,10 @@ export async function weeklyReport(siteId: string, now = new Date()) {
     improvements: await improvementsDigest(siteId, now),
     externalAuthority: await externalAuthority(siteId, now),
     businessImpact: await businessWeek(siteId, now),
+    keywordContent: await keywordWeek(siteId, now).catch((e) => {
+      if (isMissingSchema(e)) return null /* keyword tables not installed yet */
+      throw e
+    }),
     readiness: await readinessDigest(siteId, now),
     connections: await searchConnections(siteId),
     blockers: await blockers(siteId),

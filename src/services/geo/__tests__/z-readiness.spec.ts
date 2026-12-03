@@ -142,8 +142,8 @@ describe("Readiness", () => {
 
   it("the weekly report carries the readiness summary and new unresolved dependencies", async () => {
     const w = await weeklyReport(pj)
-    expect(WEEKLY_VERSION).toBe("weekly-v4")
-    expect(w.version).toBe("weekly-v4")
+    expect(WEEKLY_VERSION).toBe("weekly-v5")
+    expect(w.version).toBe("weekly-v5")
     expect(w.readiness.total).toBe(CHECKLIST.length)
     expect(w.readiness.newUnresolved.length).toBe(w.readiness.summary.pending + w.readiness.summary.blocked)
     expect(w.readiness.newUnresolved.every((i) => i.status === "pending" || i.status === "blocked")).toBe(true)

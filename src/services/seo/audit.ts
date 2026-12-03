@@ -79,6 +79,8 @@ export interface PageSnapshot {
   contentSha256: string | null
   declaredModified: string | null
   declaredPublished: string | null
+  /** Internal links on this page (resolved, no query/fragment, assets/ignored paths left out) with anchor text — 6F. */
+  outlinks?: Array<{ to: string; anchor: string }>
 }
 
 export interface AuditResult {
@@ -733,6 +735,19 @@ export async function auditSite(site: SiteInput): Promise<AuditResult> {
     contentSha256: c.parsed?.contentSha256 ?? null,
     declaredModified: c.parsed?.declaredModified ?? null,
     declaredPublished: c.parsed?.declaredPublished ?? null,
+    outlinks: (() => {
+      const seenLink = new Set<string>()
+      const out: Array<{ to: string; anchor: string }> = []
+      for (const a of c.parsed?.anchors ?? []) {
+        const t = internal(a.href, c.url)
+        if (!t || sameUrl(t, c.url)) continue
+        const k = `${t} ${a.text}`
+        if (seenLink.has(k)) continue
+        seenLink.add(k)
+        out.push({ to: t, anchor: a.text })
+      }
+      return out
+    })(),
   }))
 
   return {

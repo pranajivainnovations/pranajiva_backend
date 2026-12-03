@@ -8,6 +8,7 @@ import { freshnessView } from "../../../services/seo/freshness"
 import { setSearchSource, syncSource } from "../../../services/seo/search-data"
 import { auditGa4, ga4Settings, ga4Status, importGa4Csv, latestAudit, REPORTS as GA4_REPORTS, saveGa4Settings, setGa4Enabled, syncGa4 } from "../../../services/seo/ga4"
 import { acquisitionView, conversionsView, excludeOrder, exclusionsView, reconciliationView, restoreOrder } from "../../../services/seo/business"
+import { addAlias, addWatch, archiveWatch, clustersView, competitorGaps, contentMap, decayView, discover, importDemand, internalLinks, keywordHistory, overlapView, performanceView, removeAlias, retireCluster, reviewCandidate, saveCluster, updateWatch, watchlistView } from "../../../services/seo/keywords"
 import { queueContentChange, retryNow, scanNow, submitNow } from "../../../services/seo/indexnow"
 import { muteFinding, saveSite, setSiteEnabled, startRun, unmuteFinding } from "../../../services/seo/monitor"
 
@@ -41,6 +42,16 @@ import { muteFinding, saveSite, setSiteEnabled, startRun, unmuteFinding } from "
  *   order_exclusions { siteId }                 the test orders a person excluded (with restores)
  *   order_exclude   { siteId, displayId, reason } mark one order as a test (never automatic)
  *   order_restore   { siteId, exclusionId, note } count it again (recorded, nothing deleted)
+ *   kw_performance  { siteId, engine, days, state, intent, language, branded, topic, watchlistOnly }  6F queries (one engine)
+ *   kw_watchlist    { siteId, archived }        watched phrases with 7/28/90-day Google and Bing figures
+ *   kw_watch_add / kw_watch_update / kw_watch_archive { siteId, ... }  follow, edit, archive (never deleted)
+ *   kw_alias_add / kw_alias_remove { siteId, ... }  a person links or unlinks a variant
+ *   kw_history      { siteId, object, id }      append-only change history
+ *   kw_discover     { siteId, seed, topic, language, intent, days }  on-demand candidates (free, review-only)
+ *   kw_review       { siteId, key, phrase, source, decision, note, targetUrl, actionType }  watch / reject / defer / propose
+ *   kw_demand_import { siteId, source, note, periodFrom, periodTo, region, csv }  owner-supplied research rows
+ *   kw_content_map / kw_clusters / kw_links / kw_decay / kw_overlap / kw_competitor_gaps { siteId, engine? }
+ *   kw_cluster_save / kw_cluster_retire { siteId, ... }  human-confirmed groups
  */
 
 const UUID = /^[0-9a-f-]{36}$/i
@@ -152,6 +163,63 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
       case "order_restore":
         res.json(await restoreOrder(siteId(), String(body.exclusionId ?? ""), body.note, opsUserId))
         return
+      case "kw_performance":
+        res.json(await performanceView(siteId(), { engine: body.engine, days: Number(body.days ?? 28), state: body.state, intent: body.intent, language: body.language, branded: body.branded, topic: body.topic, watchlistOnly: body.watchlistOnly === true }))
+        return
+      case "kw_watchlist":
+        res.json(await watchlistView(siteId(), body.archived === true))
+        return
+      case "kw_watch_add":
+        res.json(await addWatch(siteId(), (body.watch ?? {}) as Record<string, unknown>, opsUserId))
+        return
+      case "kw_watch_update":
+        res.json(await updateWatch(siteId(), String(body.id ?? ""), (body.watch ?? {}) as Record<string, unknown>, opsUserId))
+        return
+      case "kw_watch_archive":
+        res.json(await archiveWatch(siteId(), String(body.id ?? ""), body.note, opsUserId))
+        return
+      case "kw_alias_add":
+        res.json(await addAlias(siteId(), String(body.watchId ?? ""), body.phrase, opsUserId))
+        return
+      case "kw_alias_remove":
+        res.json(await removeAlias(siteId(), String(body.id ?? ""), opsUserId))
+        return
+      case "kw_history":
+        res.json(await keywordHistory(siteId(), String(body.object ?? ""), String(body.id ?? "")))
+        return
+      case "kw_discover":
+        res.json(await discover(siteId(), { seed: body.seed, topic: body.topic, language: body.language, intent: body.intent, days: Number(body.days ?? 28), max: Number(body.max ?? 60) }))
+        return
+      case "kw_review":
+        res.json(await reviewCandidate(siteId(), body as Record<string, unknown>, opsUserId))
+        return
+      case "kw_demand_import":
+        res.json(await importDemand(siteId(), body as Record<string, unknown>, opsUserId))
+        return
+      case "kw_content_map":
+        res.json(await contentMap(siteId()))
+        return
+      case "kw_clusters":
+        res.json(await clustersView(siteId()))
+        return
+      case "kw_cluster_save":
+        res.json(await saveCluster(siteId(), (body.cluster ?? {}) as Record<string, unknown>, opsUserId))
+        return
+      case "kw_cluster_retire":
+        res.json(await retireCluster(siteId(), String(body.id ?? ""), body.note, opsUserId))
+        return
+      case "kw_links":
+        res.json(await internalLinks(siteId()))
+        return
+      case "kw_decay":
+        res.json(await decayView(siteId(), body.engine === "bing" ? "bing" : "google"))
+        return
+      case "kw_overlap":
+        res.json(await overlapView(siteId(), body.engine === "bing" ? "bing" : "google"))
+        return
+      case "kw_competitor_gaps":
+        res.json(await competitorGaps(siteId()))
+        return
       case "connector_key_delete":
         await removeConnectorKey(siteId(), body.connector, opsUserId)
         res.json({ ok: true })
@@ -165,7 +233,7 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
       return
     }
     if (isMissingSchema(e)) {
-      res.status(503).json({ error: String(body.action).startsWith("indexnow") ? "The IndexNow tables are not installed yet (backend migration 1729900000000-IndexNow)." : /^(ga4|acquisition|conversions|reconciliation|order_)/.test(String(body.action)) ? "The GA4 tables are not installed yet (backend migration 1732000000000-Ga4Import)." : "The SEO monitor tables are not installed yet (backend migration 1729700000000-SeoMonitor)." })
+      res.status(503).json({ error: String(body.action).startsWith("indexnow") ? "The IndexNow tables are not installed yet (backend migration 1729900000000-IndexNow)." : String(body.action).startsWith("kw_") ? "The keyword tables are not installed yet (backend migration 1732100000000-KeywordIntel)." : /^(ga4|acquisition|conversions|reconciliation|order_)/.test(String(body.action)) ? "The GA4 tables are not installed yet (backend migration 1732000000000-Ga4Import)." : "The SEO monitor tables are not installed yet (backend migration 1729700000000-SeoMonitor)." })
       return
     }
     console.error(`[ops/seo] ${body.action}: ${e instanceof Error ? e.message : e}`)

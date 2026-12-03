@@ -14,6 +14,8 @@ export interface ParsedPage {
   words: number
   /** Every <a href>, as written. */
   links: string[]
+  /** <a href> with its visible text (or aria-label / image alt), at most 400 per page, text at most 120 characters (6F internal links). */
+  anchors: Array<{ href: string; text: string }>
   /** <img> tags with no alt attribute at all (alt="" is a deliberate decorative image). */
   imagesWithoutAlt: number
   images: number
@@ -120,6 +122,15 @@ export function parsePage(html: string): ParsedPage {
   const words = decode(bodyText).split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length
 
   const links = tags(html, "a").map((t) => attrs(t).href).filter((h): h is string => Boolean(h))
+  const anchors: Array<{ href: string; text: string }> = []
+  for (const m of html.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi)) {
+    if (anchors.length >= 400) break
+    const a = attrs(`<a${m[1]}>`)
+    if (!a.href) continue
+    const alt = tags(m[2], "img").map((t) => attrs(t).alt).find(Boolean)
+    const text = decode(m[2].replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim() || a["aria-label"] || alt || ""
+    anchors.push({ href: a.href, text: text.slice(0, 120) })
+  }
   const imgs = tags(html, "img").map(attrs)
   const headings = [...html.matchAll(/<h([1-3])\b[^>]*>([\s\S]*?)<\/h\1>/gi)]
     .map((m) => decode(m[2].replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim().slice(0, 200))
@@ -135,6 +146,7 @@ export function parsePage(html: string): ParsedPage {
     h1Count: (html.match(/<h1[\s>]/gi) ?? []).length,
     words,
     links,
+    anchors,
     imagesWithoutAlt: imgs.filter((a) => !("alt" in a)).length,
     images: imgs.length,
     jsonld,

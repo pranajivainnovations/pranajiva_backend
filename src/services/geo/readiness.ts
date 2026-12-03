@@ -1,5 +1,6 @@
 import { seoDb } from "../seo/db"
 import { ga4Status } from "../seo/ga4"
+import { keywordReadiness } from "../seo/keywords"
 import { alertSettings } from "./alerts"
 import { boardTask } from "./intervention-links"
 import { interventionProposals } from "./intervention-proposals"
@@ -89,6 +90,7 @@ async function load(c: Ctx) {
     rows<{ platform: string }>(`SELECT DISTINCT platform FROM meta.accounts WHERE workspace_id = $1 AND status = 'active'`, [c.slug]),
   ])
   const ga4 = await ga4Status(c.siteId).catch(() => null)
+  const kw = await keywordReadiness(c.siteId).catch(() => null)
   const [lead, weeklySnap, opsOrders] = await Promise.all([
     rows(`SELECT 1 FROM seo.analytics_rows WHERE site_id = $1 AND report = 'events' AND dims->>'eventName' = 'generate_lead' LIMIT 1`, [c.siteId]),
     rows<{ at: string }>(`SELECT MAX(as_of) AS at FROM geo.report_snapshots WHERE site_id = $1 AND kind = 'weekly'`, [c.siteId]),
@@ -115,6 +117,7 @@ async function load(c: Ctx) {
     leadSeen: lead.length > 0,
     lastWeeklySnapshot: weeklySnap[0]?.at ?? null,
     cancelledUnreviewed: opsOrders[0]?.n ?? 0,
+    kw,
   }
 }
 type Data = Awaited<ReturnType<typeof load>>
@@ -396,6 +399,32 @@ export const CHECKLIST: Def[] = [
       if (!d.lastWeeklySnapshot) return { status: "pending", detail: "No weekly report has been frozen yet" }
       const age = (c.now.getTime() - new Date(d.lastWeeklySnapshot).getTime()) / 864e5
       return age <= 8 ? { status: "completed", detail: `Last frozen ${day(d.lastWeeklySnapshot)}` } : { status: "pending", detail: `Last frozen ${day(d.lastWeeklySnapshot)} — more than a week ago` }
+    },
+  },
+  {
+    key: "keyword_data",
+    area: "Search",
+    title: "Keyword & Content data (Search Console queries)",
+    priority: 1,
+    link: "geo/keywords",
+    nextAction: "Keep the daily Google and Bing imports on; Keywords reads their query rows.",
+    derive: (_c, d) => {
+      const q = d.kw?.queries ?? []
+      if (!q.length) return { status: "pending", detail: "No final query rows imported yet" }
+      return { status: "completed", detail: q.map((r: any) => `${r.source === "google" ? "Google" : "Bing"} ${r.first} to ${r.last}`).join("; ") }
+    },
+  },
+  {
+    key: "page_links",
+    area: "Search",
+    title: "Internal link evidence from the daily crawl",
+    priority: 2,
+    link: "geo/keywords?tab=content",
+    nextAction: "Nothing to do: the daily SEO crawl stores each page's internal links.",
+    derive: (_c, d) => {
+      const l = d.kw?.links
+      if (!l || !l.n) return { status: "pending", detail: "Stored by the next daily SEO crawl" }
+      return { status: "completed", detail: `${l.n} internal links from the crawl of ${day(l.at)}` }
     },
   },
   {
