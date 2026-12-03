@@ -7,7 +7,30 @@ import { MARKETPLACES } from "./entities"
  * never a look-alike (pranajiva.com is someone else).
  */
 
-export type SourceLabel = "owned" | "editorial" | "marketplace" | "competitor" | "institution" | "community" | "unknown"
+export type SourceLabel = "owned" | "editorial" | "marketplace" | "competitor" | "institution" | "community" | "directory" | "partner" | "navigation" | "name_clash" | "unknown"
+export const SOURCE_LABELS: SourceLabel[] = ["owned", "editorial", "institution", "directory", "partner", "marketplace", "community", "competitor", "name_clash", "navigation", "unknown"]
+
+/**
+ * Sprint 5 — who a website belongs to, kept apart from what kind of website it is: a marketplace
+ * listing or a brand's own social post is never an independent endorsement.
+ *   owned        PranaJiva's own (approved domains / connected accounts only)
+ *   partner      a corporate partner or event PranaJiva worked with
+ *   commercial   a seller, marketplace or brand with a commercial interest
+ *   independent  an independent publisher, educator or institution (only ever set by a person)
+ *   unrelated    another organisation that happens to share the name
+ *   unknown      not decided — never counted as independent
+ */
+export type Affiliation = "owned" | "partner" | "commercial" | "independent" | "unrelated" | "unknown"
+export const AFFILIATIONS: Affiliation[] = ["owned", "partner", "commercial", "independent", "unrelated", "unknown"]
+
+/** The affiliation a kind of website implies when nobody has set one. Never "independent": that needs a person. */
+export function impliedAffiliation(label: SourceLabel): Affiliation {
+  if (label === "owned") return "owned"
+  if (label === "partner") return "partner"
+  if (label === "marketplace" || label === "competitor") return "commercial"
+  if (label === "name_clash") return "unrelated"
+  return "unknown"
+}
 
 const COMMUNITY = ["youtube.com", "youtu.be", "instagram.com", "facebook.com", "reddit.com", "quora.com", "pinterest.com", "linkedin.com", "x.com", "twitter.com", "medium.com", "tiktok.com"]
 const MARKET_HOSTS = [...new Set([...MARKETPLACES.values(), "amazon.com", "flipkart.com", "snapdeal.com", "etsy.com", "ajio.com", "tatacliq.com"])]
@@ -42,9 +65,18 @@ export function brandForHost(host: string, brandNames: string[]): string | null 
  * marketplace; a community; a brand's own website by its name (rules-v2: brand sites are commercial
  * competitors, not "sources engines trust"); an institution; a publisher; otherwise unknown.
  */
-export function suggestLabel(host: string, ownDomains: string[], competitorDomains: string[], brandNames: string[] = []): SourceLabel {
+export function suggestLabel(
+  host: string,
+  ownDomains: string[],
+  competitorDomains: string[],
+  brandNames: string[] = [],
+  identity: { unrelatedHosts?: string[]; brandStems?: string[] } = {}
+): SourceLabel {
   const h = normalizeDomain(host)
   if (ownDomains.map(normalizeDomain).includes(h)) return "owned"
+  /* Another organisation with the same name (approved list in GEO settings), or a look-alike of our own name: identity confusion, never a competitor. */
+  if ((identity.unrelatedHosts ?? []).map(normalizeDomain).some((d) => endsWith(h, d))) return "name_clash"
+  if (isLookalike(h, ownDomains, identity.brandStems ?? [])) return "name_clash"
   if (competitorDomains.map(normalizeDomain).includes(h)) return "competitor"
   if (MARKET_HOSTS.some((d) => endsWith(h, d))) return "marketplace"
   if (COMMUNITY.some((d) => endsWith(h, d))) return "community"
@@ -52,6 +84,18 @@ export function suggestLabel(host: string, ownDomains: string[], competitorDomai
   if (INSTITUTION.some((r) => r.test(h))) return "institution"
   if (PUBLISHERS.some((d) => endsWith(h, d))) return "editorial"
   return "unknown"
+}
+
+/**
+ * A website whose name contains PranaJiva's name but is not one of its approved domains (pranajiva.com,
+ * pranajiva-shop.in…). A flag for a person to review, never proof of anything.
+ */
+export function isLookalike(host: string, ownDomains: string[], brandStems: string[]): boolean {
+  const h = normalizeDomain(host)
+  if (ownDomains.map(normalizeDomain).some((d) => endsWith(h, d))) return false
+  if (MARKET_HOSTS.some((d) => endsWith(h, d)) || COMMUNITY.some((d) => endsWith(h, d))) return false
+  const stem = compact(h.split(".").slice(0, -1).join(""))
+  return brandStems.map(compact).some((b) => b.length >= 5 && stem.includes(b))
 }
 
 /** Map, search and directions links are navigation, not sources: they are never counted as citations of authority. */

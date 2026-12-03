@@ -1,7 +1,7 @@
 import { metaDb } from "./db"
 import { graphGet, IgApiError } from "./graph"
 import { askClaudeJson, mergeSettings } from "./ai"
-import { account, type AccountRow, IgError, logExec, markTokenDead, systemToken, upsertMedia } from "./automation"
+import { account, type AccountRow, IgError, logExec, markTokenDead, syncPagePosts, systemToken, upsertMedia } from "./automation"
 
 /**
  * Instagram analytics, content ideas and the competitor watchlist.
@@ -896,5 +896,14 @@ export async function nightlyInsights(): Promise<{ accounts: number; failed: num
       failed++
     }
   }
-  return { accounts: rows.length, failed }
+  /* Facebook Pages: their own posts (Sprint 5 — the Page row used to hold only the DM token). Read-only. */
+  const { rows: pages } = await metaDb().query(`SELECT id FROM meta.accounts WHERE platform = 'facebook' AND status = 'active'`)
+  for (const p of pages) {
+    try {
+      await syncPagePosts(p.id)
+    } catch {
+      failed++
+    }
+  }
+  return { accounts: rows.length + pages.length, failed }
 }

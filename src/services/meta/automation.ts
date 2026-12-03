@@ -9,6 +9,8 @@ import {
   inspectToken,
   listComments,
   listMedia,
+  listPagePosts,
+  type PagePost,
   replyToComment,
   sendMessage,
   sendPrivateReply,
@@ -380,8 +382,35 @@ export async function upsertMedia(accountId: string, m: { id: string; caption?: 
   )
 }
 
+/** A Facebook Page post in the shape the posts table keeps (same table as Instagram, its own account row). */
+export function pagePostAsMedia(p: PagePost) {
+  const type = p.status_type === "added_video" ? "VIDEO" : p.status_type === "added_photos" ? "IMAGE" : "POST"
+  return { id: p.id, caption: p.message, permalink: p.permalink_url, media_type: type, media_product_type: "FACEBOOK", thumbnail_url: p.full_picture, timestamp: p.created_time }
+}
+
+/**
+ * The connected Facebook Page's own posts, read with its stored Page token. Until Sprint 5 the Page
+ * row only held that token for Instagram DMs and webhooks, so no Page post was ever imported.
+ */
+export async function syncPagePosts(accountId: string) {
+  const a = await account(accountId)
+  if (a.platform !== "facebook") throw new IgError("Only a Facebook Page has Page posts.")
+  const token = a.status === "disconnected" ? null : await credential(a.id, "page_token")
+  if (!token) throw new IgError("This Page has no stored Page token. Reconnect Instagram in settings to fetch it again.")
+  let posts: PagePost[]
+  try {
+    posts = await listPagePosts(a.external_id, token, 50)
+  } catch (error) {
+    if (error instanceof IgApiError && error.tokenInvalid) await markTokenDead(a.id, error.message)
+    throw new IgError(`Could not load posts from the Facebook Page: ${error instanceof Error ? error.message : error}`)
+  }
+  for (const p of posts) await upsertMedia(a.id, pagePostAsMedia(p))
+  return { count: posts.length }
+}
+
 export async function syncMedia(accountId: string) {
   const a = await account(accountId)
+  if (a.platform === "facebook") return syncPagePosts(accountId)
   let media
   try {
     media = await listMedia(a.external_id, await systemToken(a), 50)

@@ -211,6 +211,28 @@ export async function listMedia(igUserId: string, token: string, limit = 30): Pr
   return res.data ?? []
 }
 
+export interface PagePost {
+  id: string
+  message?: string
+  permalink_url?: string
+  created_time?: string
+  status_type?: string
+  full_picture?: string
+}
+
+/**
+ * The Facebook Page's own published posts, newest first (read with the Page token; needs
+ * pages_read_engagement, which the connected system user already carries). Read-only.
+ */
+export async function listPagePosts(pageId: string, token: string, limit = 50): Promise<PagePost[]> {
+  const res = await call<{ data: PagePost[] }>(
+    "GET",
+    `/${encodeURIComponent(pageId)}/posts?fields=id,message,permalink_url,created_time,status_type,full_picture&limit=${limit}`,
+    token
+  )
+  return res.data ?? []
+}
+
 export function getMedia(mediaId: string, token: string): Promise<IgMedia> {
   return call<IgMedia>("GET", `/${encodeURIComponent(mediaId)}?fields=${MEDIA_FIELDS}`, token)
 }

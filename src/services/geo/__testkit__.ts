@@ -32,6 +32,7 @@ import { SEO_FRESHNESS_SQL } from "../seo/freshness-sql"
 import { GEO_REPORTS_SQL } from "./reports-sql"
 import { GEO_INTERVENTIONS_SQL } from "./interventions-sql"
 import { GEO_IMPROVEMENTS_SQL } from "./improvements-sql"
+import { GEO_PRESENCE_SQL } from "./presence-sql"
 import { SEO_MONITOR_SQL } from "../../migrations/1729700000000-SeoMonitor"
 import { INDEXNOW_SQL } from "../../migrations/1729900000000-IndexNow"
 import { seoDb } from "../seo/db"
@@ -75,12 +76,13 @@ export async function rebuild(): Promise<void> {
   await db().query(GEO_REPORTS_SQL)
   await db().query(GEO_INTERVENTIONS_SQL)
   await db().query(GEO_IMPROVEMENTS_SQL)
+  await db().query(GEO_PRESENCE_SQL)
 }
 
 /** Between tests: empty the measurements, keep the seeded questions as they were. */
 export async function reset(geo: Record<string, unknown> = {}): Promise<void> {
   await db().query(
-    `TRUNCATE geo.intervention_snapshots, geo.intervention_events, geo.intervention_opportunities, geo.interventions, geo.alerts, geo.search_queries, geo.opportunity_evidence, geo.validation_labels, geo.validation_sets, geo.report_snapshots, geo.schedule_dispatches, geo.schedules, geo.extraction_items, geo.extractions, geo.review_log, geo.opportunities, geo.source_labels, geo.claim_reviews, geo.claims, geo.mentions, geo.analyses, geo.fact_snapshots, geo.facts, geo.rosters,
+    `TRUNCATE geo.presence_observations, geo.presences, geo.intervention_snapshots, geo.intervention_events, geo.intervention_opportunities, geo.interventions, geo.alerts, geo.search_queries, geo.opportunity_evidence, geo.validation_labels, geo.validation_sets, geo.report_snapshots, geo.schedule_dispatches, geo.schedules, geo.extraction_items, geo.extractions, geo.review_log, geo.opportunities, geo.source_labels, geo.claim_reviews, geo.claims, geo.mentions, geo.analyses, geo.fact_snapshots, geo.facts, geo.rosters,
               geo.reconciliations, geo.cost_revisions, geo.entity_verdicts, geo.attachments, geo.corrections, geo.citations, geo.requests, geo.runs,
               geo.prompt_versions, geo.prompts, geo.competitors, geo.provider_keys, geo.provider_key_events`
   )

@@ -13,7 +13,7 @@ import { extractClaims, type ClaimRow, type Fact } from "./claims"
 import { discoverInSentences, discoverNames, domainHints, EXTRACTOR_VERSION, findEntity, MARKETPLACES, suggestKind, type MentionRow, type RosterEntry } from "./entities"
 import { assignQueries, classify, COVERAGE_VERSION, indexingTasks, loadPages as loadCoveragePages, loadSearchQueries, type QuestionIn } from "./coverage"
 import { COMPATIBLE_VERSIONS, generateOpportunities, GENERATOR_VERSION, type Cohort, type OppCitation } from "./opportunities"
-import { brandForHost, safeHref, suggestLabel, type SourceLabel } from "./sources"
+import { AFFILIATIONS, brandForHost, impliedAffiliation, isNavigation, safeHref, SOURCE_LABELS, suggestLabel, type Affiliation, type SourceLabel } from "./sources"
 
 /**
  * Stage 3 — intelligence on stored answers (rule-based; no provider is called, nothing is
@@ -810,7 +810,7 @@ interface CitationJoin {
 }
 
 /** Citations of the counted answers only (ScopeRun.requestIds). */
-async function citationsIn(siteId: string, requestIds: string[]): Promise<CitationJoin[]> {
+export async function citationsIn(siteId: string, requestIds: string[]): Promise<CitationJoin[]> {
   if (!requestIds.length) return []
   const { rows } = await seoDb().query(
     `SELECT c.request_id, r.run_id, c.kind, c.url, c.raw_url, c.host, c.title, c.owned, p.key AS prompt_key, p.category, v.branded
@@ -824,13 +824,28 @@ async function citationsIn(siteId: string, requestIds: string[]): Promise<Citati
   return rows
 }
 
-async function labelsFor(siteId: string) {
-  const { rows } = await seoDb().query(`SELECT host, label, note, set_by, set_at FROM geo.source_labels WHERE site_id = $1`, [siteId])
-  const { rows: site } = await seoDb().query(`SELECT settings->'geo'->'brandDomains' AS d FROM seo.sites WHERE id = $1`, [siteId])
+export interface LabelInfo {
+  label: SourceLabel
+  set: boolean
+  note: string | null
+  /** Who the website belongs to; implied by its kind until a person sets it. Never "independent" unless a person said so. */
+  affiliation: Affiliation
+  affiliationSet: boolean
+}
+
+export async function labelsFor(siteId: string) {
+  const { rows } = await seoDb().query(`SELECT host, label, affiliation, note, set_by, set_at FROM geo.source_labels WHERE site_id = $1`, [siteId])
+  const { rows: site } = await seoDb().query(
+    `SELECT settings->'geo'->'brandDomains' AS d, settings->'geo'->'brandAliases' AS a, settings->'geo'->'unrelatedEntities' AS u FROM seo.sites WHERE id = $1`,
+    [siteId]
+  )
   const list = await roster(siteId)
   const own = (site[0]?.d ?? []) as string[]
+  const unrelated = (Array.isArray(site[0]?.u) ? site[0].u : []) as Array<{ name?: string; hosts?: string[] }>
+  const unrelatedHosts = unrelated.flatMap((u) => (Array.isArray(u.hosts) ? u.hosts.map(String) : []))
+  const brandStems = [...((site[0]?.a ?? []) as string[]), ...own.map((d) => normalizeDomain(d).split(".")[0])]
   const compDomains = list.filter((c) => c.status === "active" || c.status === "to_verify").flatMap((c) => c.domains)
-  const manual = new Map<string, { label: SourceLabel; note: string | null }>(rows.map((r) => [r.host, r]))
+  const manual = new Map<string, { label: SourceLabel; affiliation: Affiliation | null; note: string | null }>(rows.map((r) => [r.host, r]))
   /* Brand names a website may belong to: the competitor list (not rejected) and names discovered by the current rules. */
   const rejected = new Set(list.filter((c) => c.status === "rejected").map((c) => c.name.toLowerCase()))
   const { rows: disc } = await seoDb().query(
@@ -840,106 +855,247 @@ async function labelsFor(siteId: string) {
   )
   const brandNames = [...list.filter((c) => c.status !== "rejected").map((c) => c.name), ...disc.map((d) => String(d.name)).filter((n) => !rejected.has(n.toLowerCase()) && !MARKETPLACES.has(n.toLowerCase()))]
   const competitorOf = (host: string) => list.find((c) => c.status !== "rejected" && c.domains.map(normalizeDomain).includes(normalizeDomain(host)))?.name ?? null
+  const unrelatedOf = (host: string) => unrelated.find((u) => (u.hosts ?? []).map((d) => normalizeDomain(String(d))).some((d) => normalizeDomain(host) === d || normalizeDomain(host).endsWith(`.${d}`)))?.name ?? null
   return {
-    labelOf: (host: string): { label: SourceLabel; set: boolean; note: string | null } => {
+    labelOf: (host: string): LabelInfo => {
       const m = manual.get(host)
-      return m ? { label: m.label, set: true, note: m.note } : { label: suggestLabel(host, own, compDomains, brandNames), set: false, note: null }
+      const label = m ? m.label : suggestLabel(host, own, compDomains, brandNames, { unrelatedHosts, brandStems })
+      return { label, set: !!m, note: m?.note ?? null, affiliation: m?.affiliation ?? impliedAffiliation(label), affiliationSet: !!m?.affiliation }
     },
     competitorOf,
+    /** The other organisation sharing the name, from the approved list in GEO settings (e.g. Pranajiva Studio, Italy). */
+    unrelatedOf,
     /** The brand a website belongs to: a verified domain first, else a match on the brand's name (a hint). */
     brandOf: (host: string) => competitorOf(host) ?? brandForHost(host, brandNames),
+    ownDomains: own,
+    brandStems,
   }
 }
 
 /** A Gemini grounding link is a per-answer redirect: pages are told apart by domain and title instead. */
-const pageKey = (c: { url: string; host: string; title: string | null; raw_url: string }) =>
-  c.raw_url.includes("vertexaisearch.cloud.google.com") ? `${c.host} · ${c.title ?? "(untitled)"}` : c.url
+const isRedirect = (raw: string) => raw.includes("vertexaisearch.cloud.google.com")
+const pageKey = (c: { url: string; host: string; title: string | null; raw_url: string }) => (isRedirect(c.raw_url) ? `${c.host} · ${c.title ?? "(untitled)"}` : c.url)
 
+type CohortKey = "api" | "app"
+interface Tally {
+  cited: Set<string>
+  occurrences: number
+  retrieved: Set<string>
+  textLinks: Set<string>
+}
+const tally = (): Tally => ({ cited: new Set(), occurrences: 0, retrieved: new Set(), textLinks: new Set() })
+const add = (t: Tally, kind: string, requestId: string) => {
+  if (kind === "inline") {
+    t.cited.add(requestId)
+    t.occurrences++
+  } else if (kind === "source") t.retrieved.add(requestId)
+  else t.textLinks.add(requestId)
+}
+const out = (t: Tally) => ({
+  citedAnswers: t.cited.size,
+  citationOccurrences: t.occurrences,
+  /* Retrieved but never cited in that answer: a set difference, so nothing is counted twice. */
+  retrievedOnlyAnswers: [...t.retrieved].filter((r) => !t.cited.has(r)).length,
+  textLinkAnswers: [...t.textLinks].filter((r) => !t.cited.has(r)).length,
+})
+
+/**
+ * When each website was first and last cited (natively) across every designated observation —
+ * baselines, weekly runs and app capture sessions — not only the latest run per engine. Map and
+ * search links are left out. Dates are the observation's week window (India time).
+ */
+export async function citationHistory(siteId: string): Promise<Map<string, { first: string; last: string; windows: string[] }>> {
+  const { rows } = await seoDb().query(
+    `SELECT DISTINCT c.host, c.url, COALESCE(u.observation_window, to_char(u.created_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')) AS w
+       FROM geo.citations c
+       JOIN geo.requests r ON r.id = c.request_id AND r.site_id = c.site_id
+       JOIN geo.runs u ON u.id = r.run_id AND u.site_id = r.site_id
+      WHERE c.site_id = $1 AND c.kind = 'inline' AND u.status IN ('completed', 'partial', 'running')
+        AND (u.purpose IN ('baseline', 'weekly', 'capture') OR (u.trigger = 'retry' AND u.purpose IS NULL))`,
+    [siteId]
+  )
+  const by = new Map<string, Set<string>>()
+  for (const r of rows) if (!isNavigation(r.url)) by.set(r.host, (by.get(r.host) ?? new Set()).add(String(r.w)))
+  return new Map([...by].map(([h, s]) => {
+    const w = [...s].sort()
+    return [h, { first: w[0], last: w[w.length - 1], windows: w }]
+  }))
+}
+
+/**
+ * Sources (Sprint 5A). Counted in distinct answers, never repeated links:
+ *   - API answers and consumer-app answers are separate cohorts with their own denominators (the
+ *     headline numbers are the API benchmark; the app is shown beside it, never added to it);
+ *   - map, search and directions links are navigation, not sources: kept apart and left out of
+ *     every count of citations;
+ *   - a Gemini redirect is a domain-only observation (the page is told apart by title, never guessed);
+ *   - another organisation with the same name (identity confusion) is shown on its own, not as a competitor.
+ */
 export async function sourcesView(siteId: string, runId: string | null) {
   const runs = await runsFor(siteId, runId)
   const cites = await citationsIn(siteId, runs.flatMap((r) => r.requestIds))
   const engineOf = new Map(runs.flatMap((r) => r.runIds.map((id) => [id, r.label] as const)))
-  const { labelOf, competitorOf } = await labelsFor(siteId)
+  const modeOf = new Map(runs.flatMap((r) => r.runIds.map((id) => [id, r.mode as CohortKey] as const)))
+  const { labelOf, competitorOf, unrelatedOf } = await labelsFor(siteId)
+  const history = await citationHistory(siteId).catch(() => new Map())
 
-  const hosts = new Map<string, { host: string; cited: Set<string>; occurrences: number; retrieved: Set<string>; textLinks: Set<string>; engines: Set<string>; prompts: Set<string>; categories: Set<string>; pages: Map<string, { key: string; href: string | null; title: string | null; cited: Set<string>; retrieved: Set<string>; occurrences: number }>; answers: Map<string, { requestId: string; engine: string; promptKey: string; cited: boolean }> }>()
+  interface HostAcc {
+    host: string
+    t: Record<CohortKey, Tally>
+    nav: Set<string>
+    engines: Map<string, { mode: CohortKey; t: Tally }>
+    prompts: Set<string>
+    categories: Set<string>
+    pages: Map<string, { key: string; href: string | null; title: string | null; domainOnly: boolean; t: Record<CohortKey, Tally> }>
+    answers: Map<string, { requestId: string; engine: string; mode: CohortKey; promptKey: string; cited: boolean; navigation: boolean }>
+  }
+  const hosts = new Map<string, HostAcc>()
   for (const c of cites) {
-    const h = hosts.get(c.host) ?? { host: c.host, cited: new Set(), occurrences: 0, retrieved: new Set(), textLinks: new Set(), engines: new Set(), prompts: new Set(), categories: new Set(), pages: new Map(), answers: new Map() }
+    const h: HostAcc = hosts.get(c.host) ?? { host: c.host, t: { api: tally(), app: tally() }, nav: new Set(), engines: new Map(), prompts: new Set(), categories: new Set(), pages: new Map(), answers: new Map() }
     const engine = engineOf.get(c.run_id) ?? "?"
-    h.engines.add(engine)
+    const mode = modeOf.get(c.run_id) ?? "api"
+    const nav = isNavigation(c.url) || labelOf(c.host).label === "navigation"
     h.prompts.add(c.prompt_key)
     h.categories.add(c.category)
-    if (c.kind === "inline") {
-      h.cited.add(c.request_id)
-      h.occurrences++
-    } else if (c.kind === "source") h.retrieved.add(c.request_id)
-    else h.textLinks.add(c.request_id)
-    const k = pageKey(c)
-    const isRedirect = c.raw_url.includes("vertexaisearch.cloud.google.com")
-    const p = h.pages.get(k) ?? { key: k, href: isRedirect ? null : safeHref(c.url), title: c.title, cited: new Set<string>(), retrieved: new Set<string>(), occurrences: 0 }
-    if (c.kind === "inline") {
-      p.cited.add(c.request_id)
-      p.occurrences++
-    } else if (c.kind === "source") p.retrieved.add(c.request_id)
-    h.pages.set(k, p)
-    const a = h.answers.get(c.request_id) ?? { requestId: c.request_id, engine, promptKey: c.prompt_key, cited: false }
-    if (c.kind === "inline") a.cited = true
+    const a = h.answers.get(c.request_id) ?? { requestId: c.request_id, engine, mode, promptKey: c.prompt_key, cited: false, navigation: nav }
+    if (nav) {
+      h.nav.add(c.request_id)
+    } else {
+      a.navigation = false
+      add(h.t[mode], c.kind, c.request_id)
+      const e = h.engines.get(engine) ?? { mode, t: tally() }
+      add(e.t, c.kind, c.request_id)
+      h.engines.set(engine, e)
+      const k = pageKey(c)
+      const p = h.pages.get(k) ?? { key: k, href: isRedirect(c.raw_url) ? null : safeHref(c.url), title: c.title, domainOnly: isRedirect(c.raw_url), t: { api: tally(), app: tally() } }
+      add(p.t[mode], c.kind, c.request_id)
+      h.pages.set(k, p)
+      if (c.kind === "inline") a.cited = true
+    }
     h.answers.set(c.request_id, a)
     hosts.set(c.host, h)
   }
   const list = [...hosts.values()].map((h) => {
     const l = labelOf(h.host)
+    const seen = history.get(h.host)
+    const api = out(h.t.api)
     return {
       host: h.host,
       label: l.label,
       labelSet: l.set,
       labelNote: l.note,
+      affiliation: l.affiliation,
+      affiliationSet: l.affiliationSet,
       competitor: competitorOf(h.host),
-      citedAnswers: h.cited.size,
-      citationOccurrences: h.occurrences,
-      /* Retrieved but never cited in that answer: a set difference, so nothing is counted twice. */
-      retrievedOnlyAnswers: [...h.retrieved].filter((r) => !h.cited.has(r)).length,
-      textLinkAnswers: [...h.textLinks].filter((r) => !h.cited.has(r)).length,
-      engines: [...h.engines].sort(),
+      sameNameAs: l.label === "name_clash" ? unrelatedOf(h.host) : null,
+      /* API benchmark (the headline). */
+      ...api,
+      /* Consumer apps — their own cohort, never added to the API numbers. */
+      app: out(h.t.app),
+      /* Answers where the only link to this website was a map, search or directions link. */
+      navigationAnswers: [...h.nav].filter((r) => !h.t.api.cited.has(r) && !h.t.app.cited.has(r) && !h.t.api.retrieved.has(r) && !h.t.app.retrieved.has(r)).length,
+      byEngine: [...h.engines].map(([engine, e]) => ({ engine, mode: e.mode, ...out(e.t) })).sort((a, b) => a.engine.localeCompare(b.engine)),
+      engines: [...h.engines.keys()].sort(),
       prompts: [...h.prompts].sort(),
       categories: [...h.categories].sort(),
+      firstCited: seen?.first ?? null,
+      lastCited: seen?.last ?? null,
       pages: [...h.pages.values()]
-        .map((p) => ({ key: p.key, href: p.href, title: p.title, citedAnswers: p.cited.size, occurrences: p.occurrences, retrievedOnlyAnswers: [...p.retrieved].filter((r) => !p.cited.has(r)).length }))
-        .sort((a, b) => b.citedAnswers - a.citedAnswers || b.retrievedOnlyAnswers - a.retrievedOnlyAnswers)
+        .map((p) => {
+          const pa = out(p.t.api)
+          const pp = out(p.t.app)
+          return { key: p.key, href: p.href, title: p.title, domainOnly: p.domainOnly, citedAnswers: pa.citedAnswers, occurrences: pa.citationOccurrences, retrievedOnlyAnswers: pa.retrievedOnlyAnswers, appCitedAnswers: pp.citedAnswers }
+        })
+        .sort((a, b) => b.citedAnswers - a.citedAnswers || b.appCitedAnswers - a.appCitedAnswers || b.retrievedOnlyAnswers - a.retrievedOnlyAnswers)
         .slice(0, 25),
-      answers: [...h.answers.values()].sort((a, b) => a.promptKey.localeCompare(b.promptKey)),
+      answers: [...h.answers.values()].sort((a, b) => a.promptKey.localeCompare(b.promptKey) || a.engine.localeCompare(b.engine)),
     }
   })
-  list.sort((a, b) => b.citedAnswers - a.citedAnswers || b.retrievedOnlyAnswers - a.retrievedOnlyAnswers || a.host.localeCompare(b.host))
+  list.sort((a, b) => b.citedAnswers - a.citedAnswers || b.app.citedAnswers - a.app.citedAnswers || b.retrievedOnlyAnswers - a.retrievedOnlyAnswers || a.host.localeCompare(b.host))
 
-  /* How the citations split by kind of website, counted in answers (one answer citing two marketplaces counts once for "marketplace"). */
-  const byLabel = new Map<string, Set<string>>()
-  for (const c of cites) if (c.kind === "inline") byLabel.set(labelOf(c.host).label, (byLabel.get(labelOf(c.host).label) ?? new Set()).add(c.request_id))
-  const citingAnswers = new Set(cites.filter((c) => c.kind === "inline").map((c) => c.request_id)).size
+  /* How the citations split by kind of website, per cohort, counted in answers (one answer citing two marketplaces counts once for "marketplace"). */
+  const cohort = (mode: CohortKey) => {
+    const scoped = runs.filter((r) => r.mode === mode)
+    const ids = new Set(scoped.flatMap((r) => r.requestIds))
+    const real = cites.filter((c) => ids.has(c.request_id) && c.kind === "inline" && !isNavigation(c.url) && labelOf(c.host).label !== "navigation")
+    const byLabel = new Map<string, Set<string>>()
+    const byAff = new Map<string, Set<string>>()
+    for (const c of real) {
+      const l = labelOf(c.host)
+      byLabel.set(l.label, (byLabel.get(l.label) ?? new Set()).add(c.request_id))
+      byAff.set(l.affiliation, (byAff.get(l.affiliation) ?? new Set()).add(c.request_id))
+    }
+    return {
+      runs: scoped.map((r) => r.label),
+      answers: ids.size,
+      citingAnswers: new Set(real.map((c) => c.request_id)).size,
+      labels: [...byLabel.entries()].map(([label, s]) => ({ label, answers: s.size })).sort((a, b) => b.answers - a.answers),
+      affiliations: [...byAff.entries()].map(([affiliation, s]) => ({ affiliation, answers: s.size })).sort((a, b) => b.answers - a.answers),
+    }
+  }
+  const api = cohort("api")
+  const app = cohort("app")
+  const navAnswers = new Set(cites.filter((c) => isNavigation(c.url) || labelOf(c.host).label === "navigation").map((c) => c.request_id))
+
+  /* Identity confusion: websites of other organisations with the same name, and answers that name one of them. */
+  const clashHosts = list.filter((h) => h.label === "name_clash")
+  const ids = runs.flatMap((r) => r.requestIds)
+  const { rows: clashMentions } = ids.length
+    ? await seoDb().query(
+        `SELECT m.name, COUNT(DISTINCT m.request_id)::int AS answers, ARRAY_AGG(DISTINCT m.request_id::text) AS request_ids
+           FROM geo.mentions m WHERE m.site_id = $1 AND m.entity_type = 'name_clash' AND m.request_id = ANY($2) GROUP BY m.name ORDER BY 2 DESC`,
+        [siteId, ids]
+      )
+    : { rows: [] as Array<{ name: string; answers: number; request_ids: string[] }> }
+
   return {
     runs,
-    answers: runs.reduce((n, r) => n + r.requestIds.length, 0),
-    citingAnswers,
-    labels: [...byLabel.entries()].map(([label, s]) => ({ label, answers: s.size })).sort((a, b) => b.answers - a.answers),
+    /* Headline = the API benchmark. */
+    answers: api.answers,
+    citingAnswers: api.citingAnswers,
+    labels: api.labels,
+    cohorts: { api, app },
+    navigation: { answers: navAnswers.size, hosts: list.filter((h) => h.navigationAnswers > 0).map((h) => ({ host: h.host, answers: h.navigationAnswers })) },
+    identity: {
+      hosts: clashHosts.map((h) => ({ host: h.host, sameNameAs: h.sameNameAs, citedAnswers: h.citedAnswers, appCitedAnswers: h.app.citedAnswers, retrievedOnlyAnswers: h.retrievedOnlyAnswers, prompts: h.prompts, firstCited: h.firstCited, lastCited: h.lastCited })),
+      mentions: clashMentions.map((m) => {
+        const req = new Set(m.request_ids)
+        return {
+          name: String(m.name),
+          answers: m.answers,
+          api: runs.filter((r) => r.mode === "api").flatMap((r) => r.requestIds).filter((x) => req.has(x)).length,
+          app: runs.filter((r) => r.mode === "app").flatMap((r) => r.requestIds).filter((x) => req.has(x)).length,
+        }
+      }),
+    },
     hosts: list,
   }
 }
 
-export async function setSourceLabel(siteId: string, hostRaw: unknown, label: unknown, note: unknown, by: string) {
+export async function setSourceLabel(siteId: string, hostRaw: unknown, label: unknown, note: unknown, by: string, affiliation?: unknown) {
   const host = normalizeDomain(String(hostRaw ?? ""))
   if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(host)) throw new GeoError("That is not a website address.")
-  const l = String(label ?? "")
-  if (!["owned", "editorial", "marketplace", "competitor", "institution", "community", "unknown"].includes(l)) throw new GeoError("Choose a label.")
-  if (l === "owned") {
-    const { rows } = await seoDb().query(`SELECT settings->'geo'->'brandDomains' AS d FROM seo.sites WHERE id = $1`, [siteId])
-    if (!((rows[0]?.d ?? []) as string[]).map(normalizeDomain).includes(host)) throw new GeoError("Only the site's own approved domains (GEO settings) can be labelled owned.")
-  }
-  const { rows: before } = await seoDb().query(`SELECT label, note FROM geo.source_labels WHERE site_id = $1 AND host = $2`, [siteId, host])
+  const l = String(label ?? "") as SourceLabel
+  if (!SOURCE_LABELS.includes(l)) throw new GeoError("Choose a label.")
+  const aff = affiliation === undefined || affiliation === null || affiliation === "" ? null : (String(affiliation) as Affiliation)
+  if (aff && !AFFILIATIONS.includes(aff)) throw new GeoError("Choose who the website belongs to.")
+  const { rows: site } = await seoDb().query(`SELECT settings->'geo'->'brandDomains' AS d FROM seo.sites WHERE id = $1`, [siteId])
+  const own = ((site[0]?.d ?? []) as string[]).map(normalizeDomain)
+  if (l === "owned" && !own.includes(host)) throw new GeoError("Only the site's own approved domains (GEO settings) can be labelled owned.")
+  if (aff === "owned" && !own.includes(host)) throw new GeoError("Only the site's own approved domains belong to it.")
+  if (aff === "independent" && ["owned", "marketplace", "competitor", "name_clash", "navigation"].includes(l))
+    throw new GeoError("An owned website, marketplace, competitor, navigation link or same-name organisation is never an independent source.")
+  const { rows: before } = await seoDb().query(`SELECT label, affiliation, note FROM geo.source_labels WHERE site_id = $1 AND host = $2`, [siteId, host])
+  const why = text(note, 500) || null
+  /* A first label is a decision; changing one a person already set needs a reason (kept in the history). */
+  if (before[0] && (before[0].label !== l || (aff ?? before[0].affiliation) !== before[0].affiliation) && !why) throw new GeoError("Say why the label changes.")
+  const finalAff = aff ?? before[0]?.affiliation ?? null
   await seoDb().query(
-    `INSERT INTO geo.source_labels (site_id, host, label, note, set_by, set_at) VALUES ($1, $2, $3, $4, $5, NOW())
-     ON CONFLICT (site_id, host) DO UPDATE SET label = EXCLUDED.label, note = EXCLUDED.note, set_by = EXCLUDED.set_by, set_at = NOW()`,
-    [siteId, host, l, text(note, 500) || null, by]
+    `INSERT INTO geo.source_labels (site_id, host, label, affiliation, note, set_by, set_at) VALUES ($1, $2, $3, $4, $5, $6, NOW())
+     ON CONFLICT (site_id, host) DO UPDATE SET label = EXCLUDED.label, affiliation = EXCLUDED.affiliation, note = COALESCE(EXCLUDED.note, geo.source_labels.note), set_by = EXCLUDED.set_by, set_at = NOW()`,
+    [siteId, host, l, finalAff, why, by]
   )
-  await log(siteId, "source", host, "labelled", before[0] ?? null, { label: l, note: text(note, 500) || null }, null, by)
+  await log(siteId, "source", host, "labelled", before[0] ?? null, { label: l, affiliation: finalAff, note: why }, why, by)
 }
 
 /* ── Claims ──────────────────────────────────────────────────────────────────────────────────── */

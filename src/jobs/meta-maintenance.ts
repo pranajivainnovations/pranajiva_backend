@@ -10,7 +10,8 @@ import { nightlyInsights } from "../services/meta/insights"
  *      be revoked or unassigned — found here instead of by the first DM that never arrives);
  *   2. rolls yesterday and today into meta.analytics_daily, which outlives the detail rows;
  *   3. trims old detail: deliveries 14 days, execution logs 90, inbox and DM history 180;
- *   4. refreshes Instagram numbers (our posts and account, then the competitor watchlist).
+ *   4. refreshes Instagram numbers (our posts and account, then the competitor watchlist) and imports
+ *      the connected Facebook Page's own posts (read-only).
  * Each step runs even if an earlier one failed.
  */
 export default async function metaMaintenance({ container }: ScheduledJobArgs): Promise<void> {

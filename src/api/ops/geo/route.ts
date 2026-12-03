@@ -7,6 +7,8 @@ import { deleteKey, keyEvents, keyStatus, saveKey } from "../../../services/geo/
 import { createRun, planRun, type RunPurpose } from "../../../services/geo/plan"
 import { addPrompt, addVersion, setPromptActive } from "../../../services/geo/questions"
 import { cancelRun, runGeo } from "../../../services/geo/runner"
+import { sourceDetail, sourceReview } from "../../../services/geo/source-review"
+import { addConnected, checkPresence, correctPresence, createPresence, exportCsv, importCsv, presenceDetail, presenceView, previewCsv, setPresenceStatus, updatePresence } from "../../../services/geo/presence"
 import { listExtractions, previewExtraction, runExtractions, saveAiSettings, startExtraction } from "../../../services/geo/intel/ai-extract"
 import {
   analyse,
@@ -77,7 +79,22 @@ import { isMissingSchema } from "../../../services/seo/db"
  *   competitor_status { siteId, competitorId, status, note }         to_verify | active (approval) | inactive | rejected
  *   discovered      { siteId, name, decision: candidate|reject, category?, note? }
  *   sources         { siteId, runId? }                               cited websites and pages, cited vs retrieved-only
- *   source_label    { siteId, host, label, note? }
+ *   source_label    { siteId, host, label, affiliation?, note? }       kind of website + who it belongs to (a change needs a reason)
+ *   source_review   { siteId }                                       5A: cited websites to review, ranked, in separate groups
+ *   source_detail   { siteId, host }                                 one website: counts, history, labels over time, register, opportunities
+ *
+ *   External presence register (5B) — manual entry and review only; nothing is fetched, edited or sent:
+ *   presences             { siteId }                                 entries, channel checklist, connected accounts not yet added
+ *   presence              { siteId, presenceId }                     one entry with its checks, comparisons and AI citations
+ *   presence_create       { siteId, channel?, url? | entityId, displayName, kind?, sourceType?, affiliation?, disclosure?, linksToSite?, topics?, productIds?, publishedOn?, note?, confirmOwned? }
+ *   presence_connected    { siteId, accountId }                      add a connected Instagram account / Facebook Page as official
+ *   presence_check        { siteId, presenceId, access, evidenceUrl?, excerpt?, checkedAt?, identity?, productFactKey?, linksToSite?, note? }
+ *   presence_correct      { siteId, presenceId, field, result, note, evidenceUrl? }
+ *   presence_status       { siteId, presenceId, status, note? }
+ *   presence_update       { siteId, presenceId, …details, reason? }
+ *   presence_csv_preview  { siteId, csv }                            validate and de-duplicate; adds nothing
+ *   presence_csv_import   { siteId, csv, digest }                    add exactly the previewed rows, as proposed
+ *   presence_csv_export   { siteId }
  *   facts           { siteId }                                       facts, snapshots
  *   fact_save       { siteId, key, type, label, value, status, scope?, keywords?, sourceUrl?, sourceNote?, asOf? }
  *   facts_import    { siteId }                                       products, prices, shipping from the site's own feed
@@ -264,9 +281,50 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
         res.json(await sourcesView(id("siteId", "siteId"), body.runId ? id("runId", "The run") : null))
         return
       case "source_label":
-        await setSourceLabel(id("siteId", "siteId"), body.host, body.label, body.note, opsUserId)
+        await setSourceLabel(id("siteId", "siteId"), body.host, body.label, body.note, opsUserId, body.affiliation)
         res.json({ ok: true })
         return
+      case "source_review":
+        res.json(await sourceReview(id("siteId", "siteId")))
+        return
+      case "source_detail":
+        res.json(await sourceDetail(id("siteId", "siteId"), body.host))
+        return
+      case "presences":
+        res.json(await presenceView(id("siteId", "siteId")))
+        return
+      case "presence":
+        res.json(await presenceDetail(id("siteId", "siteId"), id("presenceId", "The entry")))
+        return
+      case "presence_create":
+        res.json(await createPresence(id("siteId", "siteId"), body, opsUserId))
+        return
+      case "presence_connected":
+        res.json(await addConnected(id("siteId", "siteId"), id("accountId", "The account"), opsUserId))
+        return
+      case "presence_check":
+        res.json(await checkPresence(id("siteId", "siteId"), id("presenceId", "The entry"), body, opsUserId))
+        return
+      case "presence_correct":
+        res.json(await correctPresence(id("siteId", "siteId"), id("presenceId", "The entry"), body, opsUserId))
+        return
+      case "presence_status":
+        res.json(await setPresenceStatus(id("siteId", "siteId"), id("presenceId", "The entry"), body, opsUserId))
+        return
+      case "presence_update":
+        res.json(await updatePresence(id("siteId", "siteId"), id("presenceId", "The entry"), body, opsUserId))
+        return
+      case "presence_csv_preview":
+        res.json(await previewCsv(id("siteId", "siteId"), body.csv))
+        return
+      case "presence_csv_import":
+        res.json(await importCsv(id("siteId", "siteId"), body.csv, body.digest, opsUserId))
+        return
+      case "presence_csv_export": {
+        const v = await presenceView(id("siteId", "siteId"))
+        res.json({ csv: exportCsv(v.entries) })
+        return
+      }
       case "facts":
         res.json(await factsView(id("siteId", "siteId")))
         return

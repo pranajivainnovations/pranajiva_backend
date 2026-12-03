@@ -522,7 +522,9 @@ export function generateOpportunities(input: {
   /* 4c–e. Other websites cited where PranaJiva is missing, by kind. Brand websites are covered above. */
   const missingIds = absent
   const promptOf = promptOfReq
-  const external = sourcesFor(missingIds, citations, ["owned", "competitor"])
+  /* Sprint 5: a same-name organisation (identity confusion) and a person-labelled navigation site are
+     never authority targets. They stay in the evidence of recognition and citation tasks, where they matter. */
+  const external = sourcesFor(missingIds, citations, ["owned", "competitor", "name_clash", "navigation"])
   const reqsOf = (host: string) => [...new Set(citations.filter((c) => c.host === host && missingIds.has(c.requestId) && c.kind !== "text_link" && !isNavigation(c.url)).map((c) => c.requestId))]
   const keysOf = (reqs: string[]) => [...new Set(reqs.map((r) => promptOf.get(r)!.promptKey))].sort()
   const enginesOf = (reqs: string[]) => [...new Set(reqs.map((r) => engineOf(promptOf.get(r)!)))]
