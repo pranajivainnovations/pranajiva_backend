@@ -23,7 +23,7 @@ import { GeoError } from "./types"
  *               change (model, search policy) is shown as a break, not compared through.
  */
 
-export const IMPACT_VERSION = "impact-v1"
+export const IMPACT_VERSION = "impact-v2" /* v2 adds GA4 landing-page signals (6D); v1 snapshots stay as frozen */
 export const WINDOWS = [7, 14, 28] as const
 const OBSERVATION_FOR: Record<number, number> = { 7: 1, 14: 2, 28: 4 }
 
@@ -69,6 +69,29 @@ async function pageWindow(siteId: string, source: string, url: string, from: str
   return { from, to, daysWithData: r.days, clicks: r.clicks, impressions: r.impressions, position: r.position == null ? null : Math.round(Number(r.position) * 100) / 100 }
 }
 
+/**
+ * 6D — GA4 sessions that STARTED on this page (landing page), final days only, all channels added
+ * (sessions, engaged sessions, key events and purchases are additive across days and channels).
+ * AI Assistant landings are shown apart. Days GA4 had no data are counted, never treated as zero.
+ */
+async function analyticsWindow(siteId: string, path: string, from: string, to: string) {
+  const { rows } = await seoDb().query(
+    `SELECT COALESCE(SUM((metrics->>'sessions')::numeric), 0) AS sessions, COALESCE(SUM((metrics->>'engagedSessions')::numeric), 0) AS engaged,
+            COALESCE(SUM((metrics->>'keyEvents')::numeric), 0) AS key_events, COALESCE(SUM((metrics->>'ecommercePurchases')::numeric), 0) AS purchases,
+            COALESCE(SUM((metrics->>'sessions')::numeric) FILTER (WHERE dims->>'sessionDefaultChannelGroup' = 'AI Assistant'), 0) AS ai
+       FROM seo.analytics_rows WHERE site_id = $1 AND report = 'landing' AND data_state = 'final' AND data_date BETWEEN $3::date AND $4::date
+        AND (COALESCE(NULLIF(regexp_replace(dims->>'landingPage', '/+$', ''), ''), '/')) = $2`,
+    [siteId, path, from, to]
+  )
+  const { rows: d } = await seoDb().query(`SELECT COUNT(DISTINCT data_date)::int AS n FROM seo.analytics_rows WHERE site_id = $1 AND report = 'site' AND data_state = 'final' AND data_date BETWEEN $2::date AND $3::date`, [
+    siteId,
+    from,
+    to,
+  ])
+  const r = rows[0]
+  return { from, to, daysWithData: d[0].n as number, sessions: Number(r.sessions), engagedSessions: Number(r.engaged), keyEvents: Number(r.key_events), purchases: Number(r.purchases), aiAssistantSessions: Number(r.ai) }
+}
+
 /** The comparison for one window, worked out now. `asOf` bounds every source (nothing after it is used). */
 export async function evaluate(siteId: string, interventionId: string, n: number, asOf = new Date()) {
   if (!(WINDOWS as readonly number[]).includes(n)) throw new GeoError("Windows are 7, 14 and 28 days.")
@@ -105,6 +128,32 @@ export async function evaluate(siteId: string, interventionId: string, n: number
       })
     }
     search[source] = { finalThrough: through, complete, pages }
+  }
+
+  /* GA4 landing-page signals (6D): the same equal windows either side of the go-live day. */
+  const { rows: g } = await seoDb().query(`SELECT MAX(data_date)::text AS d FROM seo.analytics_rows WHERE site_id = $1 AND report = 'site' AND data_state = 'final'`, [siteId])
+  const gaThrough = (g[0]?.d as string) ?? null
+  const gaPages = []
+  for (const url of urls) {
+    const path = new URL(url).pathname.replace(/\/+$/, "") || "/"
+    const postTo = addDays(changeDay, n)
+    const before = await analyticsWindow(siteId, path, addDays(changeDay, -n), addDays(changeDay, -1))
+    const after = await analyticsWindow(siteId, path, addDays(changeDay, 1), gaThrough && gaThrough < postTo ? gaThrough : postTo)
+    const why = !gaThrough
+      ? "No final GA4 data imported."
+      : before.daysWithData < n
+        ? `No comparable baseline: GA4 has ${before.daysWithData} of the ${n} days before the change.`
+        : after.daysWithData < n
+          ? `GA4 final data covers ${after.daysWithData} of the ${n} days after the change so far.`
+          : before.sessions + after.sessions < 10
+            ? "Fewer than 10 landing sessions across both windows — too few to read."
+            : null
+    gaPages.push({ url, path, before, after, label: (why ? "insufficient" : combine([dir(before.sessions, after.sessions), dir(before.engagedSessions, after.engagedSessions)])) as Label, why })
+  }
+  const analytics = {
+    finalThrough: gaThrough,
+    pages: gaPages,
+    definition: "GA4 sessions that began on the page (landing page), final days only, property time zone. Key events and purchases are those sessions' counts, not attributed sales.",
   }
 
   /* AI answers: the Nth eligible weekly observation after the change, per engine, against the baseline. */
@@ -187,6 +236,7 @@ export async function evaluate(siteId: string, interventionId: string, n: number
     due: addDays(changeDay, n + 1),
     baseline: baseline ? { id: baseline.id, revision: baseline.revision, retrospective: baseline.retrospective, asOf: new Date(baseline.as_of).toISOString(), sha256: baseline.sha256 } : null,
     search,
+    analytics,
     geo,
     consumerAppCapturesSinceChange: apps[0].n,
     pages,
@@ -265,6 +315,7 @@ export async function freezeEvaluation(siteId: string, interventionId: string, n
 export function labelsOf(body: any) {
   return {
     search: Object.fromEntries((["google", "bing"] as const).map((s) => [s, (body.search?.[s]?.pages ?? []).map((p: any) => p.label)])),
+    ...(body.analytics ? { ga4: (body.analytics.pages ?? []).map((p: any) => p.label) } : {}),
     geo: Object.fromEntries((body.geo ?? []).map((g: any) => [g.provider, g.label])),
     crawlers: (body.pages ?? []).map((p: any) => p.crawlerVisits.label),
   }

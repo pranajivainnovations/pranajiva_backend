@@ -3,7 +3,9 @@ import { createHash } from "crypto"
 import { resolveConnectorKey } from "../seo/connector-keys"
 import { freshnessView } from "../seo/freshness"
 import { googleCredentials, searchSettings } from "../seo/search-data"
+import { acquisitionView, conversionsView, reconciliationView } from "../seo/business"
 import { seoDb } from "../seo/db"
+import { ga4Status } from "../seo/ga4"
 import { alertsView } from "./alerts"
 import { externalAuthority } from "./authority-report"
 import { readinessDigest } from "./readiness"
@@ -23,8 +25,9 @@ import { GeoError } from "./types"
  */
 
 /* v2 (Sprint 5E): External Authority section; new/lost sources leave out map and search links, as Sources does.
-   v3: Readiness section (summary, new unresolved and overdue dependencies). */
-export const WEEKLY_VERSION = "weekly-v3"
+   v3: Readiness section (summary, new unresolved and overdue dependencies).
+   v4 (Sprint 6E): Business Impact section (GA4 last 7 complete days, OPS orders, reconciliation). */
+export const WEEKLY_VERSION = "weekly-v4"
 
 const canonical = (v: unknown): string =>
   Array.isArray(v) ? `[${v.map(canonical).join(",")}]` : v && typeof v === "object" ? `{${Object.keys(v as object).sort().map((k) => `${JSON.stringify(k)}:${canonical((v as any)[k])}`).join(",")}}` : JSON.stringify(v ?? null)
@@ -134,6 +137,55 @@ async function blockers(siteId: string) {
   return out
 }
 
+/**
+ * 6E — Business Impact for the last 7 complete GA4 days. The same views as GEO → Business Impact
+ * (same definitions, so totals agree with the detail page). Absent data carries its state — not
+ * connected, no data yet, not measured — and is never shown as zero.
+ */
+export async function businessWeek(siteId: string, now = new Date()) {
+  const g = await ga4Status(siteId, now).catch(() => null)
+  const state = !g || g.state === "not_configured" ? "not_connected" : ["not_verified", "no_access"].includes(g.state) ? "blocked" : g.state === "failing" ? "failing" : g.state === "off" ? "off" : "connected"
+  const recon = await reconciliationView(siteId, 7, now)
+  const ops = { window: recon.window, comparedFrom: (recon as any).comparedFrom ?? null, orders: recon.ops, ga4: recon.ga4, difference: recon.difference, notes: recon.notes }
+  if (state !== "connected" && state !== "failing") return { state, note: g ? `GA4 is ${g.state.replace(/_/g, " ")}.` : "GA4 status could not be read.", ga4: null, ops }
+  const acq = await acquisitionView(siteId, 7)
+  if (!acq.window) return { state: "no_data" as const, note: acq.note ?? "No final GA4 data yet.", ga4: null, ops }
+  const conv = await conversionsView(siteId, 7)
+  const channel = (name: string) => acq.channels?.find((c) => c.name === name) ?? null
+  const pick = (c: ReturnType<typeof channel>) => (c ? { sessions: c.current.sessions, previous: c.previous ? c.previous.sessions : null } : { sessions: 0, previous: acq.site?.previous ? 0 : null })
+  const ivs = await improvementsDigest(siteId, now)
+  return {
+    state,
+    note: state === "failing" ? `The last GA4 import failed: ${g?.lastRun?.error ?? ""}`.trim() : null,
+    ga4: {
+      window: acq.window,
+      coverage: acq.coverage,
+      trackingSince: acq.trackingSince,
+      sessions: { current: acq.site!.current.sessions, previous: acq.site!.previous ? acq.site!.previous.sessions : null },
+      engagementRate: acq.site!.current.engagementRate,
+      users: acq.users,
+      aiAssistant: acq.ai!.observed ? { sessions: acq.ai!.native!.sessions, sources: acq.ai!.sources.map((x) => ({ source: x.source, provider: x.provider, sessions: x.sessions })) } : { sessions: 0, sources: [], observed: false },
+      aiElsewhere: acq.ai!.elsewhere.map((x) => ({ source: x.source, channel: x.channel, sessions: x.sessions })),
+      organicSearch: pick(channel("Organic Search")),
+      organicSocial: pick(channel("Organic Social")),
+      landingPages: (acq.landingPages ?? []).slice(0, 5).map((p) => ({
+        path: p.path,
+        sessions: p.current.sessions,
+        aiSessions: p.aiSessions,
+        improvements: p.links?.improvements.map((i) => i.number) ?? [],
+        opportunities: p.links?.opportunities.length ?? 0,
+      })),
+      shopping: (conv.stages ?? []).filter((st) => st.key !== "lead").flatMap((st) => st.events.map((e) => ({ event: e.event, current: e.current, previous: e.previous }))),
+      leads: conv.lead ?? null,
+      measured: conv.measured ?? null,
+      provisional: acq.provisional ?? null,
+      notes: acq.notes ?? [],
+    },
+    ops,
+    improvementsWithGa4: ivs.outcomes.filter((o: any) => o.labels.ga4).map((o: any) => ({ number: o.number, title: o.title, milestone: o.milestone, ga4: o.labels.ga4 })),
+  }
+}
+
 export async function weeklyReport(siteId: string, now = new Date()) {
   const trends = await trendsView(siteId, now)
   const engines = []
@@ -183,6 +235,7 @@ export async function weeklyReport(siteId: string, now = new Date()) {
     alertPreview: alerts.preview?.map((a) => ({ severity: a.severity, title: a.title })) ?? null,
     improvements: await improvementsDigest(siteId, now),
     externalAuthority: await externalAuthority(siteId, now),
+    businessImpact: await businessWeek(siteId, now),
     readiness: await readinessDigest(siteId, now),
     connections: await searchConnections(siteId),
     blockers: await blockers(siteId),

@@ -63,6 +63,53 @@ async function lastFinalDay(siteId: string): Promise<string | null> {
   return rows[0]?.d ?? null
 }
 
+/** The first day GA4 has any data for this site. Days before it were not tracked — never a measured zero. */
+async function trackingSince(siteId: string): Promise<string | null> {
+  const { rows } = await seoDb().query(`SELECT MIN(data_date)::text AS d FROM seo.analytics_rows WHERE site_id = $1 AND report = 'site'`, [siteId])
+  return rows[0]?.d ?? null
+}
+
+async function provisionalRows(siteId: string, report: string, after: string) {
+  const { rows } = await seoDb().query(
+    `SELECT data_date::text AS d, dims, metrics FROM seo.analytics_rows WHERE site_id = $1 AND report = $2 AND data_date > $3 AND data_state = 'provisional'`,
+    [siteId, report, after]
+  )
+  return rows as Array<{ d: string; dims: Record<string, string>; metrics: Record<string, number> }>
+}
+
+const pathOf = (u: string) => {
+  try {
+    return new URL(u, "https://x.invalid").pathname.replace(/\/+$/, "") || "/"
+  } catch {
+    return u
+  }
+}
+
+/**
+ * 6D — what already exists for each landing page, by reference: the SEO page inventory, GEO
+ * opportunities and improvements aimed at it, and AI answers that cited it. Links only; GA4 totals
+ * are never copied onto (or added up across) the linked records.
+ */
+export async function landingLinks(siteId: string, paths: string[]) {
+  const want = [...new Set(paths.map(pathOf))]
+  const out = new Map<string, { seoPage: { url: string; status: number | null; inSitemap: boolean } | null; opportunities: Array<{ id: string; title: string; status: string }>; improvements: Array<{ id: string; number: number; title: string; status: string }>; citations: number }>()
+  for (const p of want) out.set(p, { seoPage: null, opportunities: [], improvements: [], citations: 0 })
+  if (!want.length) return out
+  const PATH = (col: string) => `COALESCE(NULLIF(regexp_replace(regexp_replace(regexp_replace(${col}, '^https?://[^/]+', ''), '[?#].*$', ''), '/+$', ''), ''), '/')`
+  const { rows: pages } = await seoDb().query(`SELECT url, status, in_sitemap, ${PATH("url")} AS p FROM seo.pages WHERE site_id = $1 AND ${PATH("url")} = ANY($2::text[])`, [siteId, want])
+  for (const r of pages) out.get(r.p)!.seoPage = { url: r.url, status: r.status ?? null, inSitemap: !!r.in_sitemap }
+  const q = async (sql: string) => (await seoDb().query(sql, [siteId, want]).catch(() => ({ rows: [] as any[] }))).rows
+  for (const r of await q(`SELECT id, title, status, ${PATH("target_url")} AS p FROM geo.opportunities WHERE site_id = $1 AND current AND target_url IS NOT NULL AND ${PATH("target_url")} = ANY($2::text[])`))
+    out.get(r.p)!.opportunities.push({ id: r.id, title: r.title, status: r.status })
+  for (const r of await q(
+    `SELECT DISTINCT i.id, i.number, i.title, i.status, ${PATH("u")} AS p FROM geo.interventions i, unnest(i.targets || COALESCE(i.affected_urls, '{}')) u WHERE i.site_id = $1 AND ${PATH("u")} = ANY($2::text[])`
+  ))
+    out.get(r.p)!.improvements.push({ id: r.id, number: r.number, title: r.title, status: r.status })
+  for (const r of await q(`SELECT ${PATH("url")} AS p, COUNT(DISTINCT request_id)::int AS n FROM geo.citations WHERE site_id = $1 AND owned AND ${PATH("url")} = ANY($2::text[]) GROUP BY 1`))
+    out.get(r.p)!.citations = r.n
+  return out
+}
+
 export function windowOf(last: string, days: number): Window {
   const from = addDays(last, -(days - 1))
   return { days, from, to: last, prevFrom: addDays(from, -days), prevTo: addDays(from, -1) }
@@ -104,6 +151,8 @@ export async function acquisitionView(siteId: string, days = 28) {
   const last = await lastFinalDay(siteId)
   if (!last) return { version: ACQUISITION_VERSION, status, window: null, note: "No final GA4 data is stored yet." }
   const w = windowOf(last, days)
+  const since = (await trackingSince(siteId)) ?? w.from
+  const hasPrev = since <= w.prevTo
   const sumBy = async (report: string, from: string, to: string, key: (dims: Record<string, string>) => string) => {
     const m = new Map<string, Sums>()
     for (const r of await rowsIn(siteId, report, from, to)) {
@@ -120,7 +169,7 @@ export async function acquisitionView(siteId: string, days = 28) {
   const ch = await sumBy("channel", w.from, w.to, (d) => d.sessionDefaultChannelGroup ?? "(not set)")
   const chPrev = await sumBy("channel", w.prevFrom, w.prevTo, (d) => d.sessionDefaultChannelGroup ?? "(not set)")
   const channels = [...new Set([...ch.keys(), ...chPrev.keys()])]
-    .map((name) => ({ name, ai: AI_CHANNELS.includes(name), current: withRates(ch.get(name) ?? zero()), previous: withRates(chPrev.get(name) ?? zero()) }))
+    .map((name) => ({ name, ai: AI_CHANNELS.includes(name), current: withRates(ch.get(name) ?? zero()), previous: hasPrev ? withRates(chPrev.get(name) ?? zero()) : null }))
     .sort((a, b) => b.current.sessions - a.current.sessions)
 
   const src = await rowsIn(siteId, "source", w.from, w.to)
@@ -157,10 +206,31 @@ export async function acquisitionView(siteId: string, days = 28) {
   const s = await ga4Settings(siteId)
   const { rows: pages } = await seoDb().query(`SELECT url FROM seo.pages WHERE site_id = $1`, [siteId])
   const known = new Set(pages.map((p) => new URL(p.url).pathname.replace(/\/$/, "") || "/"))
-  const landingPages = [...landing.entries()]
-    .map(([path, sums]) => ({ path, inInventory: known.has(path.replace(/\/$/, "") || "/"), current: withRates(sums), aiSessions: landingAi.get(path)?.sessions ?? 0 }))
-    .sort((a, b) => b.current.sessions - a.current.sessions)
-    .slice(0, 50)
+  const top = [...landing.entries()].sort((a, b) => b[1].sessions - a[1].sessions).slice(0, 50)
+  const links = await landingLinks(siteId, top.map(([p]) => p))
+  const landingPages = top.map(([path, sums]) => ({
+    path,
+    inInventory: known.has(path.replace(/\/$/, "") || "/"),
+    current: withRates(sums),
+    aiSessions: landingAi.get(path)?.sessions ?? 0,
+    links: links.get(pathOf(path)) ?? null,
+  }))
+
+  /* Days after the last final day: shown apart, labelled provisional, never added to the window. */
+  const prov = { site: zero(), ai: zero(), aiSources: new Map<string, Sums & { source: string; medium: string; provider: string | null }>(), days: new Set<string>() }
+  for (const r of await provisionalRows(siteId, "site", w.to)) {
+    addTo(prov.site, r.metrics)
+    prov.days.add(r.d)
+  }
+  for (const r of await provisionalRows(siteId, "source", w.to)) {
+    if (!AI_CHANNELS.includes(r.dims.sessionDefaultChannelGroup)) continue
+    addTo(prov.ai, r.metrics)
+    const k = `${r.dims.sessionSource}|${r.dims.sessionMedium}`
+    const a = prov.aiSources.get(k) ?? { ...zero(), source: r.dims.sessionSource ?? "(not set)", medium: r.dims.sessionMedium ?? "(not set)", provider: aiProvider(r.dims.sessionSource) }
+    addTo(a, r.metrics)
+    prov.aiSources.set(k, a)
+  }
+  const provDays = [...prov.days].sort()
 
   return {
     version: ACQUISITION_VERSION,
@@ -169,7 +239,8 @@ export async function acquisitionView(siteId: string, days = 28) {
     window: w,
     coverage: await coverage(siteId, w.from, w.to, days),
     previousCoverage: await coverage(siteId, w.prevFrom, w.prevTo, days),
-    site: { current: withRates(site), previous: withRates(sitePrev) },
+    trackingSince: since,
+    site: { current: withRates(site), previous: hasPrev ? withRates(sitePrev) : null },
     users: period[0] ? { totalUsers: Number(period[0].metrics.totalUsers ?? 0), activeUsers: Number(period[0].metrics.activeUsers ?? 0), from: period[0].dims.from, to: period[0].dims.to } : null,
     channels,
     ai: {
@@ -181,8 +252,19 @@ export async function acquisitionView(siteId: string, days = 28) {
     },
     sources: [...sources.values()].map((x) => ({ channel: x.channel, source: x.source, medium: x.medium, ...withRates(x.sums) })).sort((a, b) => b.sessions - a.sessions).slice(0, 50),
     landingPages,
+    provisional: provDays.length
+      ? {
+          from: provDays[0],
+          to: provDays[provDays.length - 1],
+          site: withRates(prov.site),
+          ai: { sessions: prov.ai.sessions, sources: [...prov.aiSources.values()].map((x) => ({ provider: x.provider, source: x.source, medium: x.medium, sessions: x.sessions })).sort((a, b) => b.sessions - a.sessions) },
+        }
+      : null,
     host: s.host,
     notes: [
+      ...(since > w.from ? [`GA4 began collecting on ${since}. Days before that were not tracked and are not counted as zero.`] : []),
+      ...(!hasPrev ? ["No previous period to compare: GA4 was not collecting then."] : []),
+      ...(provDays.length ? [`${provDays[0]} to ${provDays[provDays.length - 1]} is provisional (GA4 may still revise it) and is shown apart, not added to the period.`] : []),
       "AI Assistant is GA4's own channel. Visits from AI tools that pass no referrer appear as Direct and are not reassigned.",
       "Google AI Overviews and AI Mode are counted by GA4 as Organic Search; they are not separated here.",
       "Users are GA4's own totals for the whole period; they are not added up across days or channels.",
@@ -210,8 +292,10 @@ export async function conversionsView(siteId: string, days = 28) {
     for (const r of await rowsIn(siteId, "events", from, to)) m[r.dims.eventName] = (m[r.dims.eventName] ?? 0) + Number(r.metrics.eventCount ?? 0)
     return m
   }
+  const since = (await trackingSince(siteId)) ?? w.from
+  const hasPrev = since <= w.prevTo
   const cur = await count(w.from, w.to)
-  const prev = await count(w.prevFrom, w.prevTo)
+  const prev = hasPrev ? await count(w.prevFrom, w.prevTo) : null
   const { rows: ever } = await seoDb().query(`SELECT 1 FROM seo.analytics_rows WHERE site_id = $1 AND report = 'events' AND dims->>'eventName' = 'generate_lead' LIMIT 1`, [siteId])
   const site = zero()
   for (const r of await rowsIn(siteId, "site", w.from, w.to)) addTo(site, r.metrics)
@@ -220,11 +304,13 @@ export async function conversionsView(siteId: string, days = 28) {
   return {
     window: w,
     coverage: await coverage(siteId, w.from, w.to, days),
-    stages: STAGES.map((s) => ({ ...s, events: s.events.map((e) => ({ event: e, current: cur[e], previous: prev[e] })) })),
+    trackingSince: since,
+    stages: STAGES.map((s) => ({ ...s, events: s.events.map((e) => ({ event: e, current: cur[e], previous: prev ? prev[e] : null })) })),
     countRatios: [ratio("view_item", "add_to_cart"), ratio("add_to_cart", "begin_checkout"), ratio("begin_checkout", "purchase")],
-    lead: ever[0] ? { state: "instrumented" as const, current: cur.generate_lead, previous: prev.generate_lead } : { state: "not_instrumented" as const, current: null, previous: null },
+    lead: ever[0] ? { state: "instrumented" as const, current: cur.generate_lead, previous: prev ? prev.generate_lead : null } : { state: "not_instrumented" as const, current: null, previous: null },
     measured: { purchases: site.ecommercePurchases, revenue: money(site.purchaseRevenue), keyEvents: site.keyEvents },
     notes: [
+      ...(since > w.from ? [`GA4 began collecting on ${since}. Days before that were not tracked and are not counted as zero.`] : []),
       "Event counts, not people. A ratio of two counts is not a conversion rate and not an ordered funnel.",
       "Contact clicks (e-mail, phone, WhatsApp) would be intent, not confirmed enquiries; only generate_lead after a successful submission counts.",
     ],
@@ -332,20 +418,28 @@ export async function reconciliationView(siteId: string, days = 28, now = new Da
   const w = windowOf(last ?? addDays(localDay(now, s.timeZone ?? "Asia/Kolkata"), -1), days)
   const ops = await ordersView(siteId, w.from, w.to)
   if (!last) return { window: w, ga4: null, ops, difference: null, notes: ["No final GA4 data is stored yet; only OPS orders are shown."] }
+  /* Compare only the days GA4 was collecting; OPS orders from before that are shown apart, never as a GA4 gap. */
+  const since = (await trackingSince(siteId)) ?? w.from
+  const cmpFrom = since > w.from ? since : w.from
+  const compared = cmpFrom === w.from ? ops : await ordersView(siteId, cmpFrom, w.to)
+  const beforeTracking = cmpFrom === w.from ? null : await ordersView(siteId, w.from, addDays(cmpFrom, -1))
   const site = zero()
-  for (const r of await rowsIn(siteId, "site", w.from, w.to)) addTo(site, r.metrics)
+  for (const r of await rowsIn(siteId, "site", cmpFrom, w.to)) addTo(site, r.metrics)
   const notes: string[] = [
+    ...(beforeTracking ? [`GA4 began collecting on ${since}; the comparison covers ${cmpFrom} to ${w.to}. ${beforeTracking.placed.orders} OPS order(s) placed before that are listed apart.`] : []),
     "GA4 counts purchases only from visitors who accepted analytics cookies and whose browser did not block the tag.",
     "COD orders count in GA4 when placed; OPS collects their cash only on delivery.",
     "Cancelled and refunded orders stay in GA4's purchase total; GA4 is measured analytics, not settled revenue.",
   ]
-  if (ops.excludedTests) notes.push(`${ops.excludedTests} test order(s) excluded from OPS totals; GA4 history cannot exclude them.`)
+  if (compared.excludedTests) notes.push(`${compared.excludedTests} test order(s) excluded from OPS totals; GA4 history cannot exclude them.`)
   if (s.currency && s.currency !== "INR") notes.push(`The GA4 property currency is ${s.currency}; OPS orders are INR — not comparable.`)
   return {
     window: w,
+    comparedFrom: cmpFrom,
     ga4: { purchases: site.ecommercePurchases, revenueInr: money(site.purchaseRevenue), currency: s.currency },
-    ops,
-    difference: { orders: ops.placed.orders - site.ecommercePurchases, valueInr: money(ops.placed.valueInr - site.purchaseRevenue) },
+    ops: compared,
+    opsBeforeTracking: beforeTracking,
+    difference: { orders: compared.placed.orders - site.ecommercePurchases, valueInr: money(compared.placed.valueInr - site.purchaseRevenue) },
     notes,
   }
 }

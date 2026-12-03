@@ -328,7 +328,7 @@ describe("5E External Authority report", () => {
     expect(r.notes.join(" ")).toMatch(/not proof/)
     /* The weekly report carries it, and freezing keeps it. */
     const w = await weeklyReport(pj)
-    expect(WEEKLY_VERSION).toBe("weekly-v3")
+    expect(WEEKLY_VERSION).toBe("weekly-v4")
     expect(w.externalAuthority.independentMentions.verified).toBe(1)
     const snap = await snapshotWeekly(pj, null, BY)
     const body = (await db().query(`SELECT body FROM geo.report_snapshots WHERE id = $1`, [snap.id])).rows[0].body

@@ -1,4 +1,5 @@
 import { seoDb } from "../seo/db"
+import { ga4Status } from "../seo/ga4"
 import { alertSettings } from "./alerts"
 import { boardTask } from "./intervention-links"
 import { interventionProposals } from "./intervention-proposals"
@@ -87,7 +88,34 @@ async function load(c: Ctx) {
     searchConnections(c.siteId).catch(() => []),
     rows<{ platform: string }>(`SELECT DISTINCT platform FROM meta.accounts WHERE workspace_id = $1 AND status = 'active'`, [c.slug]),
   ])
-  return { gemini: gemini.length > 0, sched, weekly, sets, alertsOn: alerts.enabled, presences, facts: facts[0] ?? { open: 0, total: 0 }, media, linked: new Set(links.map((l) => l.asset_key)), proposals, search, social: new Set(social.map((s) => s.platform)) }
+  const ga4 = await ga4Status(c.siteId).catch(() => null)
+  const [lead, weeklySnap, opsOrders] = await Promise.all([
+    rows(`SELECT 1 FROM seo.analytics_rows WHERE site_id = $1 AND report = 'events' AND dims->>'eventName' = 'generate_lead' LIMIT 1`, [c.siteId]),
+    rows<{ at: string }>(`SELECT MAX(as_of) AS at FROM geo.report_snapshots WHERE site_id = $1 AND kind = 'weekly'`, [c.siteId]),
+    rows<{ n: number }>(
+      `SELECT COUNT(*)::int AS n FROM orders.orders o WHERE o.brand = $1 AND o.status = 'cancelled' AND o.created_at > NOW() - INTERVAL '90 days'
+          AND NOT EXISTS (SELECT 1 FROM seo.order_exclusions e WHERE e.order_id = o.id AND e.site_id = $2)`,
+      [c.slug, c.siteId]
+    ),
+  ])
+  return {
+    gemini: gemini.length > 0,
+    sched,
+    weekly,
+    sets,
+    alertsOn: alerts.enabled,
+    presences,
+    facts: facts[0] ?? { open: 0, total: 0 },
+    media,
+    linked: new Set(links.map((l) => l.asset_key)),
+    proposals,
+    search,
+    social: new Set(social.map((s) => s.platform)),
+    ga4,
+    leadSeen: lead.length > 0,
+    lastWeeklySnapshot: weeklySnap[0]?.at ?? null,
+    cancelledUnreviewed: opsOrders[0]?.n ?? 0,
+  }
 }
 type Data = Awaited<ReturnType<typeof load>>
 
@@ -273,11 +301,111 @@ export const CHECKLIST: Def[] = [
   {
     key: "ga4",
     area: "Analytics",
-    title: "GA4 integration with OPS",
+    title: "GA4 access (read-only)",
     priority: 1,
     link: "?view=search",
-    nextAction: "Sprint 6: GA4 AI referral sessions, key events and revenue through the existing property and read-only service account.",
-    initial: { status: "in_progress", detail: "Sprint 6 — plan prepared" },
+    nextAction: "Keep Viewer access for the service account; re-run Check access after any property change.",
+    derive: (_c, d) => {
+      const g = d.ga4
+      if (!g) return { status: "pending", detail: "GA4 status could not be read" }
+      if (g.state === "not_configured") return { status: "pending", detail: "No GA4 property ID is saved" }
+      if (g.state === "not_verified") return { status: "pending", detail: `Property ${g.propertyId} saved; access not checked yet` }
+      if (g.state === "no_access") return { status: "blocked", detail: `The service account cannot read property ${g.propertyId} (Viewer role needed)` }
+      return { status: "completed", detail: `Property ${g.propertyId}: access checked ${g.audit ? day(g.audit.at) : ""}`.trim() }
+    },
+  },
+  {
+    key: "ga4_import",
+    area: "Analytics",
+    title: "GA4 daily import",
+    priority: 1,
+    link: "?view=search",
+    nextAction: "Nothing to do while it runs daily; fix it here if it fails.",
+    derive: (_c, d) => {
+      const g = d.ga4
+      if (!g || ["not_configured", "not_verified", "no_access"].includes(g.state)) return { status: "pending", detail: "Waits for verified GA4 access" }
+      if (g.state === "off") return { status: "pending", detail: "Verified; the daily import is off" }
+      if (g.state === "failing") return { status: "blocked", detail: `The last import failed: ${String(g.lastRun?.error ?? "no reason recorded").slice(0, 160)}` }
+      if (g.state === "awaiting_first_import") return { status: "in_progress", detail: "On; the first import has not finished yet" }
+      return { status: "completed", detail: `Last import ${g.lastSuccess ? day(g.lastSuccess) : "—"}; final data through ${g.latestFinalDate ?? "—"}` }
+    },
+  },
+  {
+    key: "ga4_events",
+    area: "Analytics",
+    title: "GA4 event validation",
+    priority: 1,
+    link: "?view=search",
+    nextAction: "Re-run Check access after storefront tracking changes.",
+    derive: (_c, d) => {
+      const c = d.ga4?.audit?.result?.checks?.find((x: any) => x.key === "events")
+      if (!c) return { status: "pending", detail: "No access check has run yet" }
+      return c.ok ? { status: "completed", detail: c.detail } : { status: "pending", detail: c.detail }
+    },
+  },
+  {
+    key: "ga4_property_metadata",
+    area: "Analytics",
+    title: "GA4 property and stream verification (Admin API)",
+    priority: 2,
+    link: "?view=search",
+    nextAction: "Enable the Google Analytics Admin API in the service account's Google Cloud project, then re-run Check access. Not blocking the import.",
+    derive: (_c, d) => {
+      const checks: any[] = d.ga4?.audit?.result?.checks ?? []
+      if (!checks.length) return { status: "pending", detail: "No access check has run yet" }
+      /* "identity" is recorded only when the Admin API could not be read; otherwise stream, currency and time zone are. */
+      if (checks.some((x) => x.key === "identity")) return { status: "blocked", detail: "Not blocking: the Admin API is not enabled, so time zone, currency and stream were checked by host name only" }
+      const stream = checks.find((x) => x.key === "stream")
+      return stream?.ok ? { status: "completed", detail: "Property time zone, currency and web stream verified" } : { status: "pending", detail: stream?.detail ?? "The web stream was not verified" }
+    },
+  },
+  {
+    key: "lead_tracking",
+    area: "Analytics",
+    title: "Corporate enquiry tracking (generate_lead)",
+    priority: 1,
+    link: "geo/impact",
+    nextAction: "Deploy the approved storefront change (generate_lead after a successful corporate enquiry) once the storefront is cleared for release.",
+    derive: (_c, d) =>
+      d.leadSeen
+        ? { status: "completed", detail: "generate_lead has been received from the storefront" }
+        : { status: "pending", detail: "Built and tested; storefront deployment on hold — enquiries are not measured yet (shown as N/A, not zero)" },
+  },
+  {
+    key: "order_reconciliation",
+    area: "Analytics",
+    title: "GA4 and OPS order reconciliation",
+    priority: 1,
+    link: "geo/impact",
+    nextAction: "Check each cancelled order; exclude only confirmed test orders, with a reason.",
+    derive: (_c, d) => {
+      if (!d.ga4?.latestFinalDate) return { status: "pending", detail: "Waits for the first GA4 import" }
+      return d.cancelledUnreviewed
+        ? { status: "pending", detail: `${plural(d.cancelledUnreviewed, "cancelled order")} in the last 90 days not reviewed as test or real (none is excluded automatically)` }
+        : { status: "completed", detail: "Reconciliation shown on Business Impact; no cancelled order awaits review" }
+    },
+  },
+  {
+    key: "weekly_report",
+    area: "GEO",
+    title: "Weekly report frozen",
+    priority: 1,
+    link: "geo/report",
+    nextAction: "Freeze the weekly report after each Monday benchmark.",
+    derive: (c, d) => {
+      if (!d.lastWeeklySnapshot) return { status: "pending", detail: "No weekly report has been frozen yet" }
+      const age = (c.now.getTime() - new Date(d.lastWeeklySnapshot).getTime()) / 864e5
+      return age <= 8 ? { status: "completed", detail: `Last frozen ${day(d.lastWeeklySnapshot)}` } : { status: "pending", detail: `Last frozen ${day(d.lastWeeklySnapshot)} — more than a week ago` }
+    },
+  },
+  {
+    key: "sprint7",
+    area: "GEO",
+    title: "Sprint 7 agentic automation",
+    priority: 2,
+    link: "geo/readiness",
+    nextAction: "Out of current scope by owner decision.",
+    initial: { status: "deferred", detail: "Deferred by the owner; no automation is built" },
   },
   {
     key: "search_google",
@@ -403,6 +531,18 @@ async function sync(siteId: string, now: Date) {
       [siteId, d.key, d.derive ? "derived" : "manual", d.area, d.title, d.priority, first.status, first.detail, d.link, SYSTEM]
     )
     if (ins.rows[0]) await event(siteId, ins.rows[0].id, "created", null, { status: first.status, detail: first.detail }, null, SYSTEM)
+  }
+
+  /* An item that used to be set by hand and is now worked out from its source: switch it, keep its history. */
+  const nowDerived = CHECKLIST.filter((d) => d.derive).map((d) => d.key)
+  const { rows: switched } = await seoDb().query(
+    `UPDATE geo.readiness_items SET source = 'derived' WHERE site_id = $1 AND key = ANY($2::text[]) AND source = 'manual' RETURNING id, key, title`,
+    [siteId, nowDerived]
+  )
+  for (const r of switched) {
+    const d = DEF.get(r.key)!
+    await seoDb().query(`UPDATE geo.readiness_items SET title = $3, area = $4, link_path = $5 WHERE id = $1 AND site_id = $2`, [r.id, siteId, d.title, d.area, d.link])
+    await event(siteId, r.id, "details", { source: "manual", title: r.title }, { source: "derived", title: d.title }, "Now worked out from its source", SYSTEM)
   }
 
   const { rows: derived } = await seoDb().query(`SELECT id, key, status, status_detail FROM geo.readiness_items WHERE site_id = $1 AND source = 'derived' AND retired_at IS NULL`, [siteId])

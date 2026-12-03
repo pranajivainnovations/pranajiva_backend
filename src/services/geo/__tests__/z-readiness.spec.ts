@@ -57,7 +57,8 @@ describe("Readiness", () => {
     expect(by.google_business).toMatchObject({ status: "pending", statusDetail: "Pending video verification (owner)" })
     expect(by.amazon_listing).toMatchObject({ status: "pending", area: "Amazon" })
     expect(by.facebook_analytics).toMatchObject({ source: "manual", status: "deferred", priority: 2 })
-    expect(by.ga4).toMatchObject({ source: "manual", status: "in_progress", statusDetail: "Sprint 6 — plan prepared" })
+    expect(by.ga4).toMatchObject({ source: "derived", status: "pending", statusDetail: "No GA4 property ID is saved" }) /* 6E: worked out from GA4, no longer set by hand */
+    expect(by.sprint7).toMatchObject({ source: "manual", status: "deferred" })
     expect(by.independent_mentions.status).toBe("pending")
     expect(by.instagram_connection.status).toBe("pending")
     /* Every item shows a next action, by default from the checklist. */
@@ -141,8 +142,8 @@ describe("Readiness", () => {
 
   it("the weekly report carries the readiness summary and new unresolved dependencies", async () => {
     const w = await weeklyReport(pj)
-    expect(WEEKLY_VERSION).toBe("weekly-v3")
-    expect(w.version).toBe("weekly-v3")
+    expect(WEEKLY_VERSION).toBe("weekly-v4")
+    expect(w.version).toBe("weekly-v4")
     expect(w.readiness.total).toBe(CHECKLIST.length)
     expect(w.readiness.newUnresolved.length).toBe(w.readiness.summary.pending + w.readiness.summary.blocked)
     expect(w.readiness.newUnresolved.every((i) => i.status === "pending" || i.status === "blocked")).toBe(true)

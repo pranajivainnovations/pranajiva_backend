@@ -1,11 +1,15 @@
 import { generateKeyPairSync } from "crypto"
 
-import { close, db, rebuild, siteId } from "../__testkit__"
+import { close, db, rebuild, reset, siteId } from "../__testkit__"
 import {
   ANALYTICS_READONLY_SCOPE as SCOPE,
 } from "../../seo/search-data"
 import { auditGa4, ga4Settings, ga4Status, importGa4Csv, runGa4Imports, runReport, safeValue, saveGa4Settings, setGa4Enabled, syncGa4 } from "../../seo/ga4"
-import { acquisitionView, aiProvider, conversionsView, excludeOrder, exclusionsView, ordersView, reconciliationView, restoreOrder } from "../../seo/business"
+import { acquisitionView, aiProvider, conversionsView, excludeOrder, exclusionsView, landingLinks, ordersView, reconciliationView, restoreOrder } from "../../seo/business"
+import { evaluate } from "../intervention-impact"
+import { createIntervention, setStatus } from "../interventions"
+import { readinessView } from "../readiness"
+import { businessWeek } from "../weekly"
 
 /**
  * Suite ZA — Sprint 6A–6C. A fake Google Analytics answers only the read-only endpoints (Data API
@@ -21,7 +25,7 @@ let cf: string
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 })
 
 /* What the fake property does; each test sets what it needs. */
-const st = { deny: false, r429: 0, currency: "INR", other: false, thr: false, lead: 0, bump: 0, badCompat: false }
+const st = { deny: false, r429: 0, currency: "INR", other: false, thr: false, lead: 0, bump: 0, badCompat: false, since: "" }
 let calls: Array<{ url: string; method: string; body: any }> = []
 const NOW = new Date("2026-12-03T02:10:00Z") /* 07:40 IST: today 3 Dec, last complete day 2 Dec */
 
@@ -39,7 +43,7 @@ function rowsFor(dims: string[], from: string, to: string): Array<[string[], num
   if (k === "eventName") return [[["view_item"], [600]], [["add_to_cart"], [120]], [["purchase"], [28]]]
   if (k === "transactionId") return [[["1001"], [1, 499]], [["1002"], [2, 998]], [["9999"], [1, 10]]]
   const out: Array<[string[], number[]]> = []
-  for (const D of enumerate(from, to)) {
+  for (const D of enumerate(st.since && st.since > from ? st.since : from, to)) {
     if (k === "date") out.push([[D], [10 + st.bump, 6, 1, 1, 499, 30]])
     if (k === "date,sessionDefaultChannelGroup") {
       out.push([[D, "Organic Search"], M(6 + st.bump, 4, 1, 1, 499)], [[D, "AI Assistant"], M(2, 1, 0, 0, 0)], [[D, "Direct"], M(1, 0, 0, 0, 0)], [[D, "Referral"], M(1, 1, 0, 0, 0)])
@@ -154,7 +158,7 @@ beforeEach(async () => {
   await db().query(`DELETE FROM seo.pages WHERE site_id = $1`, [pj])
   await db().query(`INSERT INTO seo.pages (site_id, url, status, in_sitemap) VALUES ($1, 'https://pranajiva.in/', 200, TRUE), ($1, 'https://pranajiva.in/knowledge/tulsi', 200, TRUE)`, [pj])
   await db().query(`TRUNCATE orders.orders`)
-  Object.assign(st, { deny: false, r429: 0, currency: "INR", other: false, thr: false, lead: 0, bump: 0, badCompat: false })
+  Object.assign(st, { deny: false, r429: 0, currency: "INR", other: false, thr: false, lead: 0, bump: 0, badCompat: false, since: "" })
   calls = []
   slept = []
 })
@@ -353,7 +357,7 @@ describe("6B acquisition", () => {
     const v90: any = await acquisitionView(pj, 90)
     expect(v90.coverage).toMatchObject({ daysWithData: 87, daysExpected: 90, complete: false })
     expect(v90.previousCoverage.daysWithData).toBe(0)
-    expect(v90.site.previous.engagementRate).toBeNull()
+    expect(v90.site.previous).toBeNull() /* GA4 was not collecting then: no previous period, not a zero */
     await expect(acquisitionView(pj, 30)).rejects.toThrow(/7, 28 or 90/)
   })
 
@@ -442,5 +446,143 @@ describe("6C conversions, orders and reconciliation", () => {
     await excludeOrder(pj, { displayId: 1004, reason: "Confirmed test after all" }, BY)
     expect(await exclusionsView(pj)).toHaveLength(2)
     expect(await exclusionsView(cf)).toEqual([])
+  })
+})
+
+describe("6B–6C data quality: untracked days, provisional days", () => {
+  it("days before GA4 began are never zero; provisional days are shown apart; reconciliation covers tracked days only", async () => {
+    st.since = "2026-11-20"
+    await connect()
+    await syncGa4(pj, "manual", BY, opts())
+    const v: any = await acquisitionView(pj, 28)
+    expect(v.trackingSince).toBe("2026-11-20")
+    expect(v.coverage).toMatchObject({ daysWithData: 10, complete: false })
+    expect(v.site.current.sessions).toBe(100) /* 20–29 Nov only; 30 Nov – 2 Dec are provisional */
+    expect(v.site.previous).toBeNull()
+    expect(v.channels.every((c: any) => c.previous === null)).toBe(true)
+    expect(v.notes.join(" ")).toMatch(/began collecting on 2026-11-20.*not counted as zero/)
+    expect(v.provisional).toMatchObject({ from: "2026-11-30", to: "2026-12-02", site: { sessions: 30 }, ai: { sessions: 6 } })
+    expect(v.provisional.ai.sources.map((x: any) => [x.source, x.sessions])).toEqual([
+      ["chatgpt.com", 3],
+      ["newbot.example", 3],
+    ])
+    const c: any = await conversionsView(pj, 28)
+    expect(c.stages[0].events.every((e: any) => e.previous === null)).toBe(true)
+
+    const o = (d: number, at: string) =>
+      db().query(`INSERT INTO orders.orders (display_id, brand, payable_paise, payment_method, payment_status, status, created_at) VALUES ($1, 'pranajiva', 89900, 'cod', 'awaiting', 'cancelled', $2)`, [d, at])
+    await o(1091, "2026-11-19T06:46:00+05:30") /* the day before GA4 began */
+    await o(1092, "2026-11-25T10:00:00+05:30")
+    const r: any = await reconciliationView(pj, 28)
+    expect(r.comparedFrom).toBe("2026-11-20")
+    expect(r.ops.placed.orders).toBe(1)
+    expect(r.opsBeforeTracking.placed.orders).toBe(1)
+    expect(r.ga4.purchases).toBe(10)
+    expect(r.difference.orders).toBe(-9)
+    expect(r.notes[0]).toMatch(/began collecting on 2026-11-20.*1 OPS order\(s\) placed before that/)
+  })
+})
+
+describe("6D links and improvement evaluation", () => {
+  const TULSI = "https://pranajiva.in/knowledge/tulsi"
+  async function liveImprovement(day: string) {
+    const iv = await createIntervention(pj, { title: "Tulsi answer", actionType: "content", targets: [TULSI], expectedOutcome: "cited" }, BY)
+    await setStatus(pj, iv.id, { status: "approved", note: "go" }, BY)
+    await setStatus(pj, iv.id, { status: "implemented", implementedAt: `${day}T10:00:00Z`, changeSummary: "New answer" }, BY)
+    return iv
+  }
+  beforeEach(async () => {
+    await reset()
+  })
+
+  it("each landing page links to what already exists for it; GA4 figures are not copied onto the links", async () => {
+    await connect()
+    await syncGa4(pj, "manual", BY, opts())
+    const iv = await liveImprovement("2026-11-15")
+    await db().query(
+      `INSERT INTO geo.opportunities (site_id, rule_key, generator_version, prompt_keys, gap_type, target_kind, target_url, title, action, rationale, evidence, priority)
+       VALUES ($1, 'zb:tulsi', 't', '{}', 'citation_gap', 'existing', $2, 'Tulsi is not cited', 'Answer it', 'r', '{}', 2)`,
+      [pj, `${TULSI}/`]
+    )
+    const links = await landingLinks(pj, ["/knowledge/tulsi", "/contact"])
+    expect(links.get("/knowledge/tulsi")).toMatchObject({
+      seoPage: { url: TULSI },
+      opportunities: [{ title: "Tulsi is not cited" }],
+      improvements: [{ id: iv.id, title: "Tulsi answer" }],
+      citations: 0,
+    })
+    expect(links.get("/contact")).toMatchObject({ seoPage: null, opportunities: [], improvements: [] })
+    const v: any = await acquisitionView(pj, 28)
+    const lp = v.landingPages.find((p: any) => p.path === "/knowledge/tulsi")
+    expect(lp.links.improvements).toHaveLength(1)
+    expect(JSON.stringify(lp.links)).not.toMatch(/sessions/)
+  })
+
+  it("GA4 landing signals use equal final windows either side of the go-live day; no baseline is labelled, not guessed", async () => {
+    await connect()
+    await syncGa4(pj, "manual", BY, opts())
+    const iv = await liveImprovement("2026-11-15")
+    const e7: any = await evaluate(pj, iv.id, 7, new Date("2026-12-03T02:10:00Z"))
+    const p = e7.analytics.pages[0]
+    expect(p.before).toMatchObject({ from: "2026-11-08", to: "2026-11-14", daysWithData: 7, sessions: 42, keyEvents: 7, purchases: 7 })
+    expect(p.after).toMatchObject({ from: "2026-11-16", to: "2026-11-22", daysWithData: 7, sessions: 42 })
+    expect(p.label).toBe("unchanged")
+    const e28: any = await evaluate(pj, iv.id, 28, new Date("2026-12-03T02:10:00Z"))
+    expect(e28.analytics.pages[0]).toMatchObject({ label: "insufficient", why: expect.stringMatching(/covers 14 of the 28 days/) })
+
+    await db().query(`TRUNCATE seo.analytics_row_changes, seo.analytics_rows, seo.analytics_reports, seo.search_syncs CASCADE`) /* a first import again */
+    st.since = "2026-11-12"
+    await syncGa4(pj, "manual", BY, opts())
+    const late: any = await evaluate(pj, iv.id, 7, new Date("2026-12-03T02:10:00Z"))
+    expect(late.analytics.pages[0]).toMatchObject({ label: "insufficient", why: expect.stringMatching(/No comparable baseline: GA4 has 3 of the 7 days/) })
+  })
+})
+
+describe("6E weekly Business Impact and readiness", () => {
+  beforeEach(async () => {
+    await reset()
+  })
+  it("the weekly section uses the detail views' totals; absent GA4 is a state, not zero", async () => {
+    const off: any = await businessWeek(pj, NOW)
+    expect(off).toMatchObject({ state: "not_connected", ga4: null })
+    expect(off.ops.orders.placed).toEqual({ orders: 0, valueInr: 0 })
+    await connect()
+    await syncGa4(pj, "manual", BY, opts())
+    const b: any = await businessWeek(pj, NOW)
+    const a: any = await acquisitionView(pj, 7)
+    expect(b.state).toBe("connected")
+    expect(b.ga4.sessions.current).toBe(a.site.current.sessions)
+    expect(b.ga4.aiAssistant).toMatchObject({ sessions: a.ai.native.sessions })
+    expect(b.ga4.organicSearch.sessions).toBe(a.channels.find((c: any) => c.name === "Organic Search").current.sessions)
+    expect(b.ga4.leads).toEqual({ state: "not_instrumented", current: null, previous: null })
+    expect(b.ga4.measured.purchases).toBe(a.site.current.ecommercePurchases)
+    expect(b.ops.window).toEqual(a.window)
+  })
+
+  it("readiness: the hand-set GA4 item becomes worked out from its source, keeping its history", async () => {
+    await db().query(
+      `INSERT INTO geo.readiness_items (site_id, key, source, area, title, priority, status, status_detail, link_path, created_by)
+       VALUES ($1, 'ga4', 'manual', 'Analytics', 'GA4 integration with OPS', 1, 'in_progress', 'Sprint 6 — plan prepared', '?view=search', 'system:readiness')
+       ON CONFLICT (site_id, key) DO UPDATE SET source = 'manual', status = 'in_progress'`,
+      [pj]
+    )
+    await connect()
+    await syncGa4(pj, "manual", BY, opts())
+    const v: any = await readinessView(pj, NOW)
+    const by = Object.fromEntries(v.items.map((i: any) => [i.key, i]))
+    expect(by.ga4).toMatchObject({ source: "derived", title: "GA4 access (read-only)" })
+    const status = Object.fromEntries(["ga4", "ga4_import", "ga4_events", "ga4_property_metadata", "lead_tracking", "order_reconciliation", "sprint7"].map((k) => [k, by[k].status]))
+    expect(status).toEqual({
+      ga4: "completed",
+      ga4_import: "completed",
+      ga4_events: "pending" /* the fake property has not sent every ecommerce event */,
+      ga4_property_metadata: "completed",
+      lead_tracking: "pending",
+      order_reconciliation: "completed",
+      sprint7: "deferred",
+    })
+    expect(by.lead_tracking.statusDetail).toMatch(/not measured yet/)
+    const { rows } = await db().query(`SELECT kind FROM geo.readiness_events WHERE item_id = $1 ORDER BY at`, [by.ga4.id])
+    expect(rows.map((r) => r.kind)).toEqual(expect.arrayContaining(["details", "status"]))
   })
 })

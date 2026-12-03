@@ -421,6 +421,7 @@ export async function syncGa4(siteId: string, trigger: "schedule" | "manual", by
         try {
           const r = await runReport(token, s.propertyId, { dims: [], metrics: PERIOD_METRICS }, pFrom, lastFinal, s.streamId, fetcher, sleep)
           const m = r.rows[0]?.metrics ?? PERIOD_METRICS.map(() => 0)
+          read += 1 /* one stored period row, so "rows read" never trails "new" */
           stored.push({
             report: "period",
             version: GA4_REPORTS_VERSION,
