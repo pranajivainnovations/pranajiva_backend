@@ -172,7 +172,11 @@ describe("automatic analysis after an observation settles", () => {
       { object: "run", object_id: week, action: "auto_analysed" },
       { object: "report", object_id: "2026-12-07", action: "weekly_snapshot" },
     ])
-    expect((await db().query(`SELECT revision, reason FROM geo.report_snapshots`)).rows).toEqual([{ revision: 1, reason: "Automatic: week of 2026-12-07 — every engine settled and analysed" }])
+    const reason = "Automatic: week of 2026-12-07 — every engine settled and analysed"
+    expect((await db().query(`SELECT kind, revision, reason FROM geo.report_snapshots ORDER BY kind`)).rows).toEqual([
+      { kind: "trends", revision: 1, reason },
+      { kind: "weekly", revision: 1, reason },
+    ])
 
     /* Nothing new: nothing happens. */
     expect(await autoAnalyse(new Date(), pj)).toEqual([])

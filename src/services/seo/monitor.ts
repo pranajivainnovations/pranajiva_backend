@@ -110,9 +110,9 @@ async function execute(site: SiteRow, runId: string): Promise<void> {
       await client.query(`DELETE FROM seo.pages WHERE site_id = $1`, [site.id])
       for (const p of result.pages) {
         await client.query(
-          `INSERT INTO seo.pages (site_id, url, status, in_sitemap, title, description, canonical, robots, h1_count, words, schema_types, inlinks, load_ms, headings, text_excerpt, content_sha256)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT (site_id, url) DO NOTHING`,
-          [site.id, p.url, p.status, p.inSitemap, p.title, p.description, p.canonical, p.robots, p.h1Count, p.words, p.schemaTypes, p.inlinks, p.loadMs, p.headings, p.excerpt, p.contentSha256]
+          `INSERT INTO seo.pages (site_id, url, status, in_sitemap, title, description, canonical, robots, h1_count, words, schema_types, inlinks, load_ms, headings, text_excerpt, content_sha256, declared_modified, declared_published)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) ON CONFLICT (site_id, url) DO NOTHING`,
+          [site.id, p.url, p.status, p.inSitemap, p.title, p.description, p.canonical, p.robots, p.h1Count, p.words, p.schemaTypes, p.inlinks, p.loadMs, p.headings, p.excerpt, p.contentSha256, p.declaredModified, p.declaredPublished]
         )
         /* When each page's content was first and last seen as it is now (a re-crawl of the same text is not a change). */
         if (p.contentSha256)

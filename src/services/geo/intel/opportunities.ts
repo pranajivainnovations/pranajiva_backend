@@ -28,7 +28,10 @@ import { isNavigation, type SourceLabel } from "./sources"
  * marketplaces become one channel decision, map and search links are not sources); and the API
  * baseline and consumer-app captures are generated as separate cohorts.
  */
-export const GENERATOR_VERSION = "opps-v2"
+/** opps-v3 (3 Dec 2026): opps-v2 unchanged, plus indexing_gap tasks from question coverage (coverage.ts). */
+export const GENERATOR_VERSION = "opps-v3"
+/** Versions whose rules the current one still applies unchanged: a task of these that is not found any more was not found, not re-ruled. */
+export const COMPATIBLE_VERSIONS = ["opps-v2", "opps-v3"]
 
 export interface OppAnswer {
   /** False for a capture whose source list is incomplete: its citations cannot be counted. */
@@ -67,6 +70,9 @@ export interface OppPage {
   robots: string | null
   inSitemap: boolean
   words: number | null
+  /** h1–h3 and main-text excerpt from the daily crawl (3C); used only when matching with { content: true }. */
+  headings?: string[]
+  excerpt?: string | null
 }
 
 export interface OppClaim {
@@ -110,7 +116,7 @@ export interface Evidence {
  * unresolved_claim (statements conflicting with approved facts). Where the fix lands (an existing
  * page, a new page, a technical fix, outside the website) is target_kind, kept apart from the gap.
  */
-export type GapType = "common_gap" | "provider_gap" | "citation_gap" | "recognition_gap" | "authority_gap" | "commercial_availability" | "geography" | "unresolved_claim"
+export type GapType = "common_gap" | "provider_gap" | "citation_gap" | "recognition_gap" | "authority_gap" | "commercial_availability" | "geography" | "unresolved_claim" | "indexing_gap"
 
 export interface Opportunity {
   ruleKey: string
@@ -227,10 +233,11 @@ export interface PageMatch extends OppPage {
  * and tool pages never qualify. Strong = at or above PAGE_CONFIDENCE (the page to improve); partial
  * = listed for a person to check. The more specific page wins a near tie.
  */
-export function matchPages(question: string, pages: OppPage[], category = "product"): { strong: PageMatch[]; partial: PageMatch[] } {
+export function matchPages(question: string, pages: OppPage[], category = "product", opts: { content?: boolean } = {}): { strong: PageMatch[]; partial: PageMatch[] } {
   const kw = keywords(question)
   if (!kw.length) return { strong: [], partial: [] }
   const intent = INTENT[category] ?? INTENT.product
+  const content = opts.content === true
   const fields = (p: OppPage) => {
     const tok = (s: string) => new Set(s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().split(" ").filter(Boolean).map(stem))
     let slug = ""
@@ -240,15 +247,29 @@ export function matchPages(question: string, pages: OppPage[], category = "produ
       slug = p.url
     }
     const slugJoined = slug.toLowerCase()
-    return { slug: tok(slug), slugJoined, title: tok(p.title ?? ""), desc: tok(p.description ?? "") }
+    return {
+      slug: tok(slug),
+      slugJoined,
+      title: tok(p.title ?? ""),
+      desc: tok(p.description ?? ""),
+      head: tok(content ? (p.headings ?? []).join(" ") : ""),
+      body: tok(content ? (p.excerpt ?? "") : ""),
+    }
   }
   const F = pages.map((p) => ({ p, f: fields(p) }))
-  const has = (f: ReturnType<typeof fields>, k: string, where: "slug" | "title" | "desc") =>
+  const has = (f: ReturnType<typeof fields>, k: string, where: "slug" | "title" | "desc" | "head" | "body") =>
     [k, ...(SYNONYMS[k] ?? [])].some((w) => (w.includes("-") ? where === "slug" && f.slugJoined.includes(w) : f[where].has(stem(w))))
+  /* Without { content } the head and body sets are empty, so scoring is exactly the metadata-only scoring. */
+  const anywhere = (f: ReturnType<typeof fields>, k: string) => has(f, k, "slug") || has(f, k, "title") || has(f, k, "desc") || has(f, k, "head") || has(f, k, "body")
+  const strength = (f: ReturnType<typeof fields>, k: string) =>
+    has(f, k, "slug") || has(f, k, "title") ? 1 : has(f, k, "head") ? 0.8 : has(f, k, "desc") ? 0.35 : has(f, k, "body") ? 0.25 : 0
   /* Rarity across the site: a word on every page ("ritual", "powder") says less than "beetroot". A
      word on no page at all ("alternatives", "cosmetic") cannot tell pages apart: it is left out of
      the weighing and costs every page a little confidence instead. */
-  const df = new Map(kw.map((k) => [k, F.filter(({ f }) => has(f, k, "slug") || has(f, k, "title") || has(f, k, "desc")).length]))
+  /* Rarity is judged on address, title, description and headings only: running text mentions most
+     products somewhere, and counting it would make every specific word look common (measured on the
+     owner-reviewed targets: 17/20 with body text in the rarity, 19/20 without). */
+  const df = new Map(kw.map((k) => [k, F.filter(({ f }) => has(f, k, "slug") || has(f, k, "title") || has(f, k, "desc") || has(f, k, "head")).length]))
   const weight = new Map(kw.map((k) => [k, df.get(k) ? Math.log(1 + pages.length / df.get(k)!) : 0]))
   const total = kw.reduce((n, k) => n + (weight.get(k) ?? 0), 0) || 1
   const unknownPenalty = Math.pow(0.9, kw.filter((k) => !df.get(k)).length)
@@ -256,9 +277,9 @@ export function matchPages(question: string, pages: OppPage[], category = "produ
   for (const { p, f } of F) {
     const { type, hub } = pageType(p.url)
     if (NEVER.includes(type)) continue
-    const matched = kw.filter((k) => has(f, k, "slug") || has(f, k, "title") || has(f, k, "desc"))
+    const matched = kw.filter((k) => anywhere(f, k))
     if (!matched.length) continue
-    const raw = kw.reduce((n, k) => n + (weight.get(k) ?? 0) * (has(f, k, "slug") || has(f, k, "title") ? 1 : has(f, k, "desc") ? 0.35 : 0), 0) / total
+    const raw = kw.reduce((n, k) => n + (weight.get(k) ?? 0) * strength(f, k), 0) / total
     const fit = intent.primary.includes(type) ? 1.15 : intent.secondary.includes(type) ? 0.85 : 0.45
     let confidence = Math.round(Math.min(1, raw * fit * (hub ? 0.85 : 1) * unknownPenalty) * 100) / 100
     /* One common word is never enough to call a page the answer ("powder" on a hair-powder page for a

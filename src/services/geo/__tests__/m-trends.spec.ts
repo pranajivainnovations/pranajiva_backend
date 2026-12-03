@@ -143,7 +143,7 @@ describe("trends", () => {
     const id = await run({ keys: ["PJ-02"] })
     await designate(id, "baseline", "2026-12-01")
     const r1 = await snapshotTrends(pj, null, BY)
-    expect(r1).toMatchObject({ revision: 1, versions: { trends: "trends-v1", metrics: "metrics-v2", extractor: "rules-v2", generator: "opps-v2" } })
+    expect(r1).toMatchObject({ revision: 1, versions: { trends: "trends-v1", metrics: "metrics-v2", extractor: "rules-v2", generator: "opps-v3" } })
     await expect(snapshotTrends(pj, "", BY)).rejects.toThrow(/Say why/)
     const r2 = await snapshotTrends(pj, "Recalculated after a brand correction", BY)
     expect(r2.revision).toBe(2)

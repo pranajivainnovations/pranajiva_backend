@@ -1,6 +1,7 @@
 import type { ScheduledJobArgs, ScheduledJobConfig } from "@medusajs/medusa"
 
 import { runExtractions } from "../services/geo/intel/ai-extract"
+import { runAlerts } from "../services/geo/alerts"
 import { autoAnalyse } from "../services/geo/intel/auto"
 import { runGeo } from "../services/geo/runner"
 import { dispatchDue } from "../services/geo/schedule/service"
@@ -31,6 +32,12 @@ export default async function geoRunner({ container }: ScheduledJobArgs): Promis
       return []
     })
     for (const e of auto) (e.outcome === "failed" ? logger.error : logger.info).call(logger, `[geo] auto-analysis ${e.outcome}: ${e.detail}`)
+    /* Alerts (only for sites where the owner turned them on): at most hourly; shown in OPS, sent nowhere. */
+    const alerts = await runAlerts().catch((e) => {
+      if (!isMissingSchema(e)) logger.error(`[geo] alerts: ${e instanceof Error ? e.message : e}`)
+      return []
+    })
+    for (const a of alerts) logger.info(`[geo] alerts: ${a.opened} opened, ${a.resolved} resolved`)
   } catch (error) {
     if (!isMissingSchema(error)) logger.error(`[geo] ${error instanceof Error ? error.message : error}`)
   }

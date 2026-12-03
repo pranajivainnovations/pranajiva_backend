@@ -77,6 +77,8 @@ export interface PageSnapshot {
   headings: string[]
   excerpt: string | null
   contentSha256: string | null
+  declaredModified: string | null
+  declaredPublished: string | null
 }
 
 export interface AuditResult {
@@ -729,6 +731,8 @@ export async function auditSite(site: SiteInput): Promise<AuditResult> {
     headings: c.parsed?.headings ?? [],
     excerpt: c.parsed?.excerpt || null,
     contentSha256: c.parsed?.contentSha256 ?? null,
+    declaredModified: c.parsed?.declaredModified ?? null,
+    declaredPublished: c.parsed?.declaredPublished ?? null,
   }))
 
   return {

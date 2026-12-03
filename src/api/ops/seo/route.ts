@@ -4,6 +4,7 @@ import { isValidOpsServiceKey, OPS_SERVICE_KEY_HEADER } from "../../../services/
 import { connectorKeyStatus, removeConnectorKey, saveConnectorKey } from "../../../services/seo/connector-keys"
 import { ingestCrawlerBatch } from "../../../services/seo/crawlers"
 import { isMissingSchema, SeoError } from "../../../services/seo/db"
+import { freshnessView } from "../../../services/seo/freshness"
 import { setSearchSource, syncSource } from "../../../services/seo/search-data"
 import { queueContentChange, retryNow, scanNow, submitNow } from "../../../services/seo/indexnow"
 import { muteFinding, saveSite, setSiteEnabled, startRun, unmuteFinding } from "../../../services/seo/monitor"
@@ -85,6 +86,9 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
         return
       case "connector_key_save":
         res.json(await saveConnectorKey(siteId(), body.connector, body.key, opsUserId))
+        return
+      case "freshness":
+        res.json(await freshnessView(siteId()))
         return
       case "crawler_ingest":
         res.json(await ingestCrawlerBatch(body.site, body.collector, body.batch, body.stats))

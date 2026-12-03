@@ -27,6 +27,9 @@ export interface ParsedPage {
   excerpt: string
   /** sha256 of the whole normalised main text: tells a real content change from a re-crawl (3E). */
   contentSha256: string | null
+  /** The page's own structured-data dates (JSON-LD dateModified / datePublished), as declared — not verified. */
+  declaredModified: string | null
+  declaredPublished: string | null
 }
 
 export const EXCERPT_CHARS = 3000
@@ -139,6 +142,8 @@ export function parsePage(html: string): ParsedPage {
     headings,
     excerpt: main.slice(0, EXCERPT_CHARS),
     contentSha256: main ? createHash("sha256").update(main.replace(/\s+/g, " ")).digest("hex") : null,
+    declaredModified: declaredDate(jsonld, "dateModified"),
+    declaredPublished: declaredDate(jsonld, "datePublished"),
   }
 }
 
@@ -250,4 +255,10 @@ export function parseFeed(xml: string): FeedItem[] {
       availability: g("availability"),
     }
   })
+}
+
+/** The latest valid date a page declares for a JSON-LD property (e.g. an Article's dateModified). */
+function declaredDate(nodes: Array<Record<string, any>>, prop: "dateModified" | "datePublished"): string | null {
+  const ts = nodes.map((n) => (typeof n[prop] === "string" ? Date.parse(n[prop]) : NaN)).filter(Number.isFinite)
+  return ts.length ? new Date(Math.max(...ts)).toISOString() : null
 }

@@ -1,5 +1,6 @@
 import { seoDb } from "../../seo/db"
 import { snapshotTrends } from "../trends"
+import { snapshotWeekly } from "../weekly"
 import { analyse, generate } from "./service"
 
 /**
@@ -107,8 +108,16 @@ async function forSite(siteId: string, roots: string[], now: Date): Promise<Auto
   }
   for (const week of await weeksToFreeze(siteId, now)) {
     const snap = await snapshotTrends(siteId, `Automatic: week of ${week} — every engine settled and analysed`, AUTO_ACTOR, now)
-    await note(siteId, "report", week, "weekly_snapshot", { snapshotId: snap.id, revision: snap.revision }, null)
-    events.push({ siteId, runIds: [], outcome: "snapshot", detail: `trend report revision ${snap.revision} frozen for the week of ${week}` })
+    /* The consolidated weekly report is frozen at the same moment, from the same data. */
+    /* A problem in the weekly report never blocks the trend snapshot: it is recorded, and the report can be frozen by hand. */
+    const weekly = await snapshotWeekly(siteId, `Automatic: week of ${week} — every engine settled and analysed`, AUTO_ACTOR, now).catch((e) => ({ error: e instanceof Error ? e.message : String(e) }))
+    await note(siteId, "report", week, "weekly_snapshot", { snapshotId: snap.id, revision: snap.revision, weekly }, null)
+    events.push({
+      siteId,
+      runIds: [],
+      outcome: "snapshot",
+      detail: `trend report revision ${snap.revision} frozen for the week of ${week}; ${"error" in weekly ? `weekly report not frozen: ${weekly.error}` : `weekly report revision ${weekly.revision}`}`,
+    })
   }
   return events
 }

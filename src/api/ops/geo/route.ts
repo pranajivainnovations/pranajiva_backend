@@ -19,6 +19,7 @@ import {
   generate,
   importCatalogue,
   opportunitiesView,
+  coverageView,
   opportunityHistory,
   reviewClaim,
   saveCompetitor,
@@ -31,6 +32,8 @@ import {
 import { designateRun, disableSchedule, enableSchedule, saveSchedule, scheduleView } from "../../../services/geo/schedule/service"
 import { getTrendSnapshot, listTrendSnapshots, snapshotTrends, trendsView } from "../../../services/geo/trends"
 import { closeSet, createValidationSet, labelItem, listValidationSets, validationReport } from "../../../services/geo/validation"
+import { alertsView, saveAlertSettings, setAlertStatus } from "../../../services/geo/alerts"
+import { listWeeklySnapshots, snapshotWeekly, weeklyReport } from "../../../services/geo/weekly"
 import { GeoError } from "../../../services/geo/types"
 import { isMissingSchema } from "../../../services/seo/db"
 
@@ -80,6 +83,13 @@ import { isMissingSchema } from "../../../services/seo/db"
  *   opps            { siteId }
  *   opp_decide      { siteId, opportunityId, status, note? }
  *   opp_history     { siteId, opportunityId }                        each week's evidence for one task
+ *   coverage        { siteId }                                       per question: intent, searches, best page, coverage class
+ *   weekly          { siteId }                                       the consolidated weekly report (live)
+ *   weekly_freeze   { siteId, reason? }                              freeze it (later revisions need a reason)
+ *   weekly_snapshots { siteId }
+ *   alerts          { siteId }                                       alerts, settings, and a live preview while off
+ *   alert_settings  { siteId, enabled?, thresholds? }
+ *   alert_status    { siteId, alertId, status, note? }               acknowledge or resolve
  *
  *   Optional paid AI extraction (off by default; its own caps, counted inside the monthly cap):
  *   ai_settings     { siteId, enabled, model, monthlyCapUsd, runCapUsd, maxOutputTokens }
@@ -263,6 +273,28 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
         return
       case "opps":
         res.json(await opportunitiesView(id("siteId", "siteId")))
+        return
+      case "coverage":
+        res.json(await coverageView(id("siteId", "siteId")))
+        return
+      case "weekly":
+        res.json(await weeklyReport(id("siteId", "siteId")))
+        return
+      case "weekly_freeze":
+        res.json(await snapshotWeekly(id("siteId", "siteId"), body.reason, opsUserId))
+        return
+      case "weekly_snapshots":
+        res.json({ snapshots: await listWeeklySnapshots(id("siteId", "siteId")) })
+        return
+      case "alerts":
+        res.json(await alertsView(id("siteId", "siteId")))
+        return
+      case "alert_settings":
+        res.json(await saveAlertSettings(id("siteId", "siteId"), body, opsUserId))
+        return
+      case "alert_status":
+        await setAlertStatus(id("siteId", "siteId"), id("alertId", "The alert"), body.status, body.note, opsUserId)
+        res.json({ ok: true })
         return
       case "opp_history":
         res.json({ history: await opportunityHistory(id("siteId", "siteId"), id("opportunityId", "The task")) })

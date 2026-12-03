@@ -11,7 +11,8 @@ import { normalizeDomain } from "../settings"
 import { GeoError, type RunConfig } from "../types"
 import { extractClaims, type ClaimRow, type Fact } from "./claims"
 import { discoverInSentences, discoverNames, domainHints, EXTRACTOR_VERSION, findEntity, MARKETPLACES, suggestKind, type MentionRow, type RosterEntry } from "./entities"
-import { generateOpportunities, GENERATOR_VERSION, type Cohort, type OppCitation } from "./opportunities"
+import { assignQueries, classify, COVERAGE_VERSION, indexingTasks, loadPages as loadCoveragePages, loadSearchQueries, type QuestionIn } from "./coverage"
+import { COMPATIBLE_VERSIONS, generateOpportunities, GENERATOR_VERSION, type Cohort, type OppCitation } from "./opportunities"
 import { brandForHost, safeHref, suggestLabel, type SourceLabel } from "./sources"
 
 /**
@@ -1015,6 +1016,67 @@ export async function reviewClaim(siteId: string, claimId: string, input: Record
   await log(siteId, "claim", claimId, "reviewed", { verdict: rows[0].verdict }, { verdict, evidenceUrl: url }, rationale, by)
 }
 
+/* ── Coverage (3C step 2) ────────────────────────────────────────────────────────────────────── */
+
+/**
+ * Per benchmark question: intent, what each engine searched for, matching Google/Bing queries, the
+ * best existing page and a coverage class. Reads the current API observations only (the same
+ * retry-resolved answers as every other view); consumer-app captures are not mixed in.
+ */
+export async function coverageView(siteId: string) {
+  const scope = (await scopeRuns(siteId)).filter((r) => r.mode === "api")
+  const requestIds = scope.flatMap((r) => r.requestIds)
+  const labelOf = new Map(scope.flatMap((r) => r.runIds.map((id) => [id, r.label] as const)))
+  const { rows: qs } = await seoDb().query(
+    `SELECT p.key, v.text, p.category, v.branded FROM geo.prompts p
+       JOIN LATERAL (SELECT * FROM geo.prompt_versions x WHERE x.prompt_id = p.id AND x.site_id = p.site_id ORDER BY x.version DESC LIMIT 1) v ON TRUE
+      WHERE p.site_id = $1 AND p.active ORDER BY p.key`,
+    [siteId]
+  )
+  const questions: QuestionIn[] = qs.map((q) => ({ key: q.key, text: q.text, category: q.category, branded: q.branded }))
+  const { rows: answers } = requestIds.length
+    ? await seoDb().query(
+        `SELECT r.id, r.run_id, r.queries_reported, p.key,
+                EXISTS (SELECT 1 FROM geo.citations c WHERE c.request_id = r.id AND c.site_id = r.site_id AND c.kind = 'inline' AND c.owned) AS cites_own,
+                ARRAY(SELECT s.query FROM geo.search_queries s WHERE s.request_id = r.id AND s.site_id = r.site_id ORDER BY s.position) AS queries
+           FROM geo.requests r
+           JOIN geo.prompt_versions v ON v.id = r.prompt_version_id AND v.site_id = r.site_id
+           JOIN geo.prompts p ON p.id = v.prompt_id AND p.site_id = v.site_id
+          WHERE r.site_id = $1 AND r.id = ANY($2)`,
+        [siteId, requestIds]
+      )
+    : { rows: [] as any[] }
+  const { pages, signals } = await loadCoveragePages(siteId)
+  const search = await loadSearchQueries(siteId)
+  const { byQuestion, unmatched } = assignQueries(questions, search)
+  const coverage = questions.map((q) => {
+    const mine = answers.filter((a) => a.key === q.key)
+    const observed = scope.map((s) => {
+      const forEngine = mine.filter((a) => s.runIds.includes(a.run_id))
+      const reported = forEngine.filter((a) => a.queries_reported === true)
+      const status: "reported" | "not_reported" | "na" = reported.length ? "reported" : forEngine.some((a) => a.queries_reported === false) ? "not_reported" : "na"
+      return { provider: s.label, status, queries: [...new Set<string>(reported.flatMap((a) => a.queries as string[]))] }
+    })
+    return classify({
+      question: q,
+      pages,
+      signals,
+      observed,
+      search: byQuestion.get(q.key) ?? [],
+      citedBy: [...new Set<string>(mine.filter((a) => a.cites_own).map((a) => labelOf.get(a.run_id) ?? "?"))].sort(),
+      answered: mine.length,
+    })
+  })
+  return {
+    version: COVERAGE_VERSION,
+    observations: scope.map((s) => ({ runId: s.runId, label: s.label, window: s.window })),
+    pagesWithContent: pages.filter((p) => (p.headings?.length ?? 0) > 0 || p.excerpt).length,
+    pages: pages.length,
+    questions: coverage,
+    unmatchedSearch: unmatched.slice(0, 25),
+  }
+}
+
 /* ── Opportunities ───────────────────────────────────────────────────────────────────────────── */
 
 /** Work out recommended tasks from the latest analyses of the baseline runs. Decided tasks keep what they were decided on. */
@@ -1079,6 +1141,14 @@ export async function generate(siteId: string, by: string) {
     siteBase: String(site[0]?.base_url ?? "").replace(/\/$/, ""),
     })
   })
+  /* opps-v3: pages that answer a benchmark question but cannot be found (API cohort only). */
+  if (ans.some((a) => cohortOf(a.run_id) === "api")) {
+    const questions: QuestionIn[] = [
+      ...new Map<string, QuestionIn>(ans.filter((a) => cohortOf(a.run_id) === "api").map((a) => [a.prompt_key, { key: a.prompt_key, text: a.prompt_text, category: a.category, branded: a.branded }])).values(),
+    ]
+    const { pages: withSignals, signals } = await loadCoveragePages(siteId)
+    for (const t of indexingTasks(questions, withSignals, signals)) opps.push({ ...t, evidence: { ...t.evidence, cohort: "api" } })
+  }
   /* A proposed task about to be rewritten keeps what it said: its previous version goes to the review log first. */
   const { rows: before } = await seoDb().query(
     `SELECT id, rule_key, generator_version, status, gap_type, target_kind, target_url, title, action, rationale, human_check, evidence, priority, prompt_keys, generated_at
@@ -1090,7 +1160,8 @@ export async function generate(siteId: string, by: string) {
   for (const o of opps) {
     const p = prior.get(o.ruleKey)
     if (!p || p.status !== "proposed") continue
-    const changed = p.generator_version !== GENERATOR_VERSION || p.title !== o.title || p.action !== o.action || sha(p.evidence) !== sha(o.evidence)
+    /* Only a change of what the task says is logged; a new generator version alone is not a change. */
+    const changed = p.title !== o.title || p.action !== o.action || sha(p.evidence) !== sha(o.evidence)
     if (!changed) continue
     await log(siteId, "opportunity", p.id, "superseded", p, { generatorVersion: GENERATOR_VERSION }, null, by)
     superseded++
@@ -1144,9 +1215,9 @@ export async function generate(siteId: string, by: string) {
   /* Not found any more: in this week's answers, or because the rules that found it changed — said apart. */
   const { rowCount: stale } = await seoDb().query(
     `UPDATE geo.opportunities SET current = FALSE, cleared_window = $3,
-            cleared_reason = CASE WHEN generator_version = $4 THEN 'not_found' ELSE 'rules_changed' END
+            cleared_reason = CASE WHEN generator_version = ANY($4) THEN 'not_found' ELSE 'rules_changed' END
       WHERE site_id = $1 AND current AND NOT (rule_key = ANY($2))`,
-    [siteId, opps.map((o) => o.ruleKey), scopeWindow, GENERATOR_VERSION]
+    [siteId, opps.map((o) => o.ruleKey), scopeWindow, COMPATIBLE_VERSIONS]
   )
   const count = (c: Cohort) => opps.filter((o) => (o.evidence.cohort ?? "api") === c).length
   return { added, refreshed, superseded, noLongerFound: stale ?? 0, evidenceRecorded: history, window: scopeWindow, pagesChecked: pages.length, baseline: count("api"), consumerApps: count("app") }
