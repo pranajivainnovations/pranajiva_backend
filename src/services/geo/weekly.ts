@@ -6,6 +6,7 @@ import { googleCredentials, searchSettings } from "../seo/search-data"
 import { seoDb } from "../seo/db"
 import { alertsView } from "./alerts"
 import { externalAuthority } from "./authority-report"
+import { readinessDigest } from "./readiness"
 import { isNavigation } from "./intel/sources"
 import { improvementsDigest } from "./intervention-impact"
 import { claimsView, coverageView, opportunitiesView } from "./intel/service"
@@ -21,8 +22,9 @@ import { GeoError } from "./types"
  * a reason and never overwrite an earlier one.
  */
 
-/* v2 (Sprint 5E): External Authority section; new/lost sources leave out map and search links, as Sources does. */
-export const WEEKLY_VERSION = "weekly-v2"
+/* v2 (Sprint 5E): External Authority section; new/lost sources leave out map and search links, as Sources does.
+   v3: Readiness section (summary, new unresolved and overdue dependencies). */
+export const WEEKLY_VERSION = "weekly-v3"
 
 const canonical = (v: unknown): string =>
   Array.isArray(v) ? `[${v.map(canonical).join(",")}]` : v && typeof v === "object" ? `{${Object.keys(v as object).sort().map((k) => `${JSON.stringify(k)}:${canonical((v as any)[k])}`).join(",")}}` : JSON.stringify(v ?? null)
@@ -181,6 +183,7 @@ export async function weeklyReport(siteId: string, now = new Date()) {
     alertPreview: alerts.preview?.map((a) => ({ severity: a.severity, title: a.title })) ?? null,
     improvements: await improvementsDigest(siteId, now),
     externalAuthority: await externalAuthority(siteId, now),
+    readiness: await readinessDigest(siteId, now),
     connections: await searchConnections(siteId),
     blockers: await blockers(siteId),
   }

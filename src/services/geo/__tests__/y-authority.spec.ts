@@ -217,6 +217,16 @@ describe("5C content distribution", () => {
     expect(v.assets.filter((a) => a.kind === "meta_media")).toEqual([])
     expect(scriptOf(null)).toBe("unknown")
   })
+
+  it("a same-name organisation stays in the register but is never content: not listed, not linkable", async () => {
+    const com = await createPresence(pj, { channel: "website", url: "https://pranajiva.com/", displayName: "Pranajiva Studio (Italy)", kind: "mention", affiliation: "unrelated", note: "Same name, unrelated" }, BY)
+    const v = await distributionView(pj, cmsFetch)
+    expect(v.assets.some((a) => a.key === com.id)).toBe(false)
+    await expect(linkAsset(pj, { assetKind: "presence", assetKey: com.id, targetKind: "question", targetKey: "PJ-01" }, BY, cmsFetch)).rejects.toThrow(/same name/)
+    /* Still in the register, unchanged. */
+    const row = (await db().query(`SELECT affiliation, status FROM geo.presences WHERE id = $1`, [com.id])).rows[0]
+    expect(row.affiliation).toBe("unrelated")
+  })
 })
 
 /* ── 5D ─────────────────────────────────────────────────────────────────────────────────────── */
@@ -318,7 +328,7 @@ describe("5E External Authority report", () => {
     expect(r.notes.join(" ")).toMatch(/not proof/)
     /* The weekly report carries it, and freezing keeps it. */
     const w = await weeklyReport(pj)
-    expect(WEEKLY_VERSION).toBe("weekly-v2")
+    expect(WEEKLY_VERSION).toBe("weekly-v3")
     expect(w.externalAuthority.independentMentions.verified).toBe(1)
     const snap = await snapshotWeekly(pj, null, BY)
     const body = (await db().query(`SELECT body FROM geo.report_snapshots WHERE id = $1`, [snap.id])).rows[0].body

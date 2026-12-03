@@ -10,6 +10,7 @@ import { cancelRun, runGeo } from "../../../services/geo/runner"
 import { sourceDetail, sourceReview } from "../../../services/geo/source-review"
 import { distributionView, linkAsset, unlinkAsset } from "../../../services/geo/distribution"
 import { addExternalStep, confirmExternal, externalProposals, externalSteps } from "../../../services/geo/external-work"
+import { addReadinessItem, readinessHistory, readinessView, retireReadinessItem, updateReadinessItem } from "../../../services/geo/readiness"
 import { addConnected, checkPresence, correctPresence, createPresence, exportCsv, importCsv, presenceDetail, presenceView, previewCsv, setPresenceStatus, updatePresence } from "../../../services/geo/presence"
 import { listExtractions, previewExtraction, runExtractions, saveAiSettings, startExtraction } from "../../../services/geo/intel/ai-extract"
 import {
@@ -104,6 +105,11 @@ import { isMissingSchema } from "../../../services/seo/db"
  *   external_confirm      { siteId, key, audience, signal, channel?, title?, plan?, opportunityIds?, ownerId?, targetDate?, priority? }
  *   external_steps        { siteId, interventionId }
  *   external_step         { siteId, interventionId, step, at?, organisation?, evidenceUrl?, presenceId?, dueOn?, note }
+ *   readiness             { siteId }  — readiness & pending actions (derived statuses re-checked and changes recorded)
+ *   readiness_history     { siteId, itemId }
+ *   readiness_update      { siteId, itemId, ownerId?, dueOn?, nextAction?, boardTaskId?, note?, link?, priority?, status? (manual items), statusDetail?, changeNote? }
+ *   readiness_add         { siteId, area, title, priority?, status?, statusDetail?, ownerId?, dueOn?, nextAction?, boardTaskId?, note?, link? }
+ *   readiness_retire      { siteId, itemId, note }  — person-added items only
  *   facts           { siteId }                                       facts, snapshots
  *   fact_save       { siteId, key, type, label, value, status, scope?, keywords?, sourceUrl?, sourceNote?, asOf? }
  *   facts_import    { siteId }                                       products, prices, shipping from the site's own feed
@@ -354,6 +360,21 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
         return
       case "external_step":
         res.json(await addExternalStep(id("siteId", "siteId"), id("interventionId", "The improvement"), body, opsUserId))
+        return
+      case "readiness":
+        res.json(await readinessView(id("siteId", "siteId")))
+        return
+      case "readiness_history":
+        res.json({ events: await readinessHistory(id("siteId", "siteId"), id("itemId", "The item")) })
+        return
+      case "readiness_update":
+        res.json(await updateReadinessItem(id("siteId", "siteId"), id("itemId", "The item"), body, opsUserId))
+        return
+      case "readiness_add":
+        res.json(await addReadinessItem(id("siteId", "siteId"), body, opsUserId))
+        return
+      case "readiness_retire":
+        res.json(await retireReadinessItem(id("siteId", "siteId"), id("itemId", "The item"), body.note, opsUserId))
         return
       case "facts":
         res.json(await factsView(id("siteId", "siteId")))

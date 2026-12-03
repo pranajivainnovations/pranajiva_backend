@@ -221,7 +221,9 @@ async function allAssets(siteId: string, fetcher?: typeof fetch) {
   }
   const { rows: reg } = await seoDb().query(
     `SELECT id, channel, kind, url, display_name, affiliation, disclosure, source_type, status, published_on::text AS published_on FROM geo.presences
-      WHERE site_id = $1 AND status <> 'retired' AND (kind IN ('content', 'mention') OR (channel IN ('youtube', 'linkedin') AND kind <> 'profile'))`,
+      WHERE site_id = $1 AND status <> 'retired' AND (kind IN ('content', 'mention') OR (channel IN ('youtube', 'linkedin') AND kind <> 'profile'))
+        /* Another organisation with the same name is not content about PranaJiva: it stays in the register and in Identity confusion only. */
+        AND affiliation <> 'unrelated' AND source_type <> 'name_clash'`,
     [siteId]
   )
   for (const p of reg)
@@ -369,9 +371,10 @@ async function resolveAsset(siteId: string, kind: AssetKind, key: string, fetche
     return docs[0].title
   }
   if (!/^[0-9a-f-]{36}$/i.test(key)) throw new GeoError("That is not a register entry.")
-  const { rows } = await seoDb().query(`SELECT display_name, status FROM geo.presences WHERE id = $1 AND site_id = $2`, [key, siteId])
+  const { rows } = await seoDb().query(`SELECT display_name, status, affiliation, source_type FROM geo.presences WHERE id = $1 AND site_id = $2`, [key, siteId])
   if (!rows[0]) throw new GeoError("That register entry is not on this site.")
   if (rows[0].status === "retired") throw new GeoError("That register entry is retired.")
+  if (rows[0].affiliation === "unrelated" || rows[0].source_type === "name_clash") throw new GeoError("That is another organisation with the same name; it is not PranaJiva content and cannot be mapped.")
   return rows[0].display_name
 }
 
