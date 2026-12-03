@@ -35,6 +35,10 @@ import { closeSet, createValidationSet, labelItem, listValidationSets, validatio
 import { alertsView, saveAlertSettings, setAlertStatus } from "../../../services/geo/alerts"
 import { listWeeklySnapshots, snapshotWeekly, weeklyReport } from "../../../services/geo/weekly"
 import { createIntervention, interventionDetail, interventionsView, refreshBaseline, setStatus as setInterventionStatus, updateDetails, updateScope } from "../../../services/geo/interventions"
+import { interventionProposals } from "../../../services/geo/intervention-proposals"
+import { refsView, setRef } from "../../../services/geo/intervention-links"
+import { verificationChecks } from "../../../services/geo/intervention-verify"
+import { freezeEvaluation, impactView, WINDOWS } from "../../../services/geo/intervention-impact"
 import { GeoError } from "../../../services/geo/types"
 import { isMissingSchema } from "../../../services/seo/db"
 
@@ -98,6 +102,12 @@ import { isMissingSchema } from "../../../services/seo/db"
  *   intervention_scope     { siteId, interventionId, actionType?, targets?, link?, unlink?, note? }  (reason needed once approved)
  *   intervention_status    { siteId, interventionId, status, note?, implementedAt?, changeSummary?, revision?, affectedUrls?, reopen?, rollback? }
  *   intervention_baseline  { siteId, interventionId, reason }               freeze a fresh baseline before the change
+ *   intervention_proposals { siteId }                                    4A review queue (proposals only; nothing is created)
+ *   intervention_refs      { siteId, interventionId }                    Research / CMS / Catalogue / Board / website links, live
+ *   intervention_ref       { siteId, interventionId, kind, remove?, key?, … }  link or unlink one (checked against its source)
+ *   intervention_checks    { siteId, interventionId }                    is the change on the live page (stored crawl data only)
+ *   intervention_impact    { siteId, interventionId }                    7/14/28-day comparison, worked out now + frozen ones
+ *   intervention_freeze    { siteId, interventionId, window, reason? }   freeze a window that is over (again only with a reason)
  *
  *   Optional paid AI extraction (off by default; its own caps, counted inside the monthly cap):
  *   ai_settings     { siteId, enabled, model, monthlyCapUsd, runCapUsd, maxOutputTokens }
@@ -315,6 +325,35 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
       case "intervention_baseline":
         res.json(await refreshBaseline(id("siteId", "siteId"), id("interventionId", "The improvement"), body.reason, opsUserId))
         return
+      case "intervention_proposals":
+        res.json(await interventionProposals(id("siteId", "siteId")))
+        return
+      case "intervention_refs":
+        res.json(await refsView(id("siteId", "siteId"), id("interventionId", "The improvement")))
+        return
+      case "intervention_ref":
+        res.json(await setRef(id("siteId", "siteId"), id("interventionId", "The improvement"), body, opsUserId))
+        return
+      case "intervention_checks":
+        res.json(await verificationChecks(id("siteId", "siteId"), id("interventionId", "The improvement")))
+        return
+      case "intervention_impact":
+        res.json(await impactView(id("siteId", "siteId"), id("interventionId", "The improvement")))
+        return
+      case "intervention_freeze": {
+        const n = Number(body.window)
+        if (!(WINDOWS as readonly number[]).includes(n)) throw new GeoError("Windows are 7, 14 and 28 days.")
+        const sid = id("siteId", "siteId")
+        const iid = id("interventionId", "The improvement")
+        const view = await impactView(sid, iid)
+        const w = view.windows.find((x) => x.window === n)
+        if (!w?.live) throw new GeoError("The change is not live yet.")
+        if (new Date().toISOString().slice(0, 10) < w.due) throw new GeoError(`The ${n}-day window is not over until ${w.due}.`)
+        const reason = String(body.reason ?? "").trim().slice(0, 500)
+        if (view.frozen.some((f) => f.milestone === `day${n}`) && !reason) throw new GeoError("It is already frozen; say why it is evaluated again (the first stays).")
+        res.json(await freezeEvaluation(sid, iid, n, reason || "Frozen by hand", opsUserId))
+        return
+      }
       case "alerts":
         res.json(await alertsView(id("siteId", "siteId")))
         return

@@ -2,6 +2,7 @@ import type { ScheduledJobArgs, ScheduledJobConfig } from "@medusajs/medusa"
 
 import { runExtractions } from "../services/geo/intel/ai-extract"
 import { runAlerts } from "../services/geo/alerts"
+import { freezeDueEvaluations } from "../services/geo/intervention-impact"
 import { autoAnalyse } from "../services/geo/intel/auto"
 import { runGeo } from "../services/geo/runner"
 import { dispatchDue } from "../services/geo/schedule/service"
@@ -38,6 +39,14 @@ export default async function geoRunner({ container }: ScheduledJobArgs): Promis
       return []
     })
     for (const a of alerts) logger.info(`[geo] alerts: ${a.opened} opened, ${a.resolved} resolved`)
+    /* Improvements (Sprint 4): once an hour, freeze the 7/14/28-day comparisons that are due. Stored data only. */
+    if (new Date().getUTCMinutes() === 25) {
+      const frozen = await freezeDueEvaluations().catch((e) => {
+        if (!isMissingSchema(e)) logger.error(`[geo] improvement evaluations: ${e instanceof Error ? e.message : e}`)
+        return []
+      })
+      for (const f of frozen) logger.info(`[geo] improvement ${f.id}: ${f.milestone} comparison frozen`)
+    }
   } catch (error) {
     if (!isMissingSchema(error)) logger.error(`[geo] ${error instanceof Error ? error.message : error}`)
   }

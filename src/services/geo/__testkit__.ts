@@ -31,6 +31,7 @@ import { SEO_CRAWLERS_SQL } from "../seo/crawlers-sql"
 import { SEO_FRESHNESS_SQL } from "../seo/freshness-sql"
 import { GEO_REPORTS_SQL } from "./reports-sql"
 import { GEO_INTERVENTIONS_SQL } from "./interventions-sql"
+import { GEO_IMPROVEMENTS_SQL } from "./improvements-sql"
 import { SEO_MONITOR_SQL } from "../../migrations/1729700000000-SeoMonitor"
 import { INDEXNOW_SQL } from "../../migrations/1729900000000-IndexNow"
 import { seoDb } from "../seo/db"
@@ -73,6 +74,7 @@ export async function rebuild(): Promise<void> {
   await db().query(SEO_FRESHNESS_SQL)
   await db().query(GEO_REPORTS_SQL)
   await db().query(GEO_INTERVENTIONS_SQL)
+  await db().query(GEO_IMPROVEMENTS_SQL)
 }
 
 /** Between tests: empty the measurements, keep the seeded questions as they were. */

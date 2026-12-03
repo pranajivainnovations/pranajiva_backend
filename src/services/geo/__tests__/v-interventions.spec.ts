@@ -202,7 +202,7 @@ describe("status and frozen baseline (4C part 1 + 4D)", () => {
     await expect(setStatus(pj, id, { status: "verified" }, BY)).rejects.toThrow(/how it was checked/)
     await setStatus(pj, id, { status: "verified", note: "Live page shows the new answer; canonical unchanged" }, BY)
     await expect(setStatus(pj, id, { status: "closed" }, BY)).rejects.toThrow(/note/)
-    await setStatus(pj, id, { status: "closed", note: "Kept" }, BY)
+    await setStatus(pj, id, { status: "closed", note: "Kept", closeDecision: "kept" }, BY)
     await setStatus(pj, id, { reopen: true, note: "PJ-19 still not cited" }, BY)
     const d = await interventionDetail(pj, id)
     expect(d.intervention).toMatchObject({ status: "proposed", revision: "abc123", affectedUrls: [RITUAL] })

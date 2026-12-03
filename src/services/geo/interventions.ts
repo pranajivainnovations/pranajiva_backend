@@ -2,6 +2,9 @@ import { createHash } from "crypto"
 
 import { seoDb } from "../seo/db"
 import { GROUNDING_REDIRECT_HOST, normalizeUrl } from "./evidence"
+import { coverageView } from "./intel/service"
+import { buildBrief, questionsOf, type Brief } from "./intervention-brief"
+import { verificationChecks } from "./intervention-verify"
 import { isMismatch, isUsable } from "./metrics"
 import { resolvedSlots } from "./observations"
 import { normalizeDomain } from "./settings"
@@ -25,7 +28,8 @@ import { GeoError, type RunConfig } from "./types"
  */
 
 export const INTERVENTIONS_VERSION = "interventions-v1"
-export const SNAPSHOT_VERSION = "ivsnap-v1"
+/** v2: fact claims per observation; specific runs for evaluations. */
+export const SNAPSHOT_VERSION = "ivsnap-v2"
 
 export const ACTION_TYPES = ["content", "factual", "technical", "catalogue", "internal_links", "external_authority", "marketplace", "social", "business_decision"] as const
 export type ActionType = (typeof ACTION_TYPES)[number]
@@ -113,6 +117,30 @@ async function siteOpportunities(siteId: string, ids: string[]) {
   return rows as Array<{ id: string; prompt_keys: string[]; rule_key: string; target_url: string | null }>
 }
 
+/** A brief edited by a person: known fields only, plain strings, bounded. */
+function cleanBrief(v: unknown, fallback: Brief | Record<string, unknown>): Record<string, unknown> {
+  if (!v || typeof v !== "object") return { ...fallback }
+  const b = v as Record<string, unknown>
+  const strs = (x: unknown, n: number) => (Array.isArray(x) ? x.map((y) => text(y, 300)).filter(Boolean).slice(0, n) : undefined)
+  return {
+    ...fallback,
+    ...(b.benefit !== undefined ? { benefit: text(b.benefit, 1000) } : {}),
+    ...(strs(b.editorial, 12) ? { editorial: strs(b.editorial, 12) } : {}),
+    ...(strs(b.checklist, 20) ? { checklist: strs(b.checklist, 20) } : {}),
+    ...(strs(b.metrics, 12) ? { metrics: strs(b.metrics, 12) } : {}),
+    ...(b.coverageNote !== undefined ? { coverageNote: text(b.coverageNote, 1000) } : {}),
+  }
+}
+
+async function defaultBrief(siteId: string, actionType: ActionType, promptKeys: string[], oppIds: string[]) {
+  const questions = await questionsOf(siteId, promptKeys)
+  const coverage = await coverageView(siteId)
+    .then((c) => c.questions.map((q: any) => ({ key: q.key as string, class: (q.class as string) ?? null, page: (q.page?.url as string) ?? null })))
+    .catch(() => [])
+  const { rows: opps } = oppIds.length ? await seoDb().query(`SELECT evidence, rule_key FROM geo.opportunities WHERE site_id = $1 AND id = ANY($2::uuid[])`, [siteId, oppIds]) : { rows: [] }
+  return buildBrief(actionType, questions, coverage, opps)
+}
+
 const uuids = (v: unknown) => (Array.isArray(v) ? v : v ? [v] : []).map((x) => String(x)).filter((x) => /^[0-9a-f-]{36}$/i.test(x))
 
 /* ── Register ────────────────────────────────────────────────────────────────────────────────── */
@@ -132,6 +160,7 @@ export async function createIntervention(siteId: string, input: Record<string, u
   )
   const ownerId = await checkOwner(input.ownerId)
   const targetDate = checkDate(input.targetDate)
+  const brief = cleanBrief(input.brief, await defaultBrief(siteId, actionType as ActionType, promptKeys, oppIds))
 
   const client = await seoDb().connect()
   try {
@@ -145,9 +174,9 @@ export async function createIntervention(siteId: string, input: Record<string, u
     if (dup[0]) throw new GeoError(`IV-${dup[0].number} (“${dup[0].title}”) is already open for this kind of change on the same page(s). Link the opportunity to it instead.`)
     const { rows: n } = await client.query(`SELECT COALESCE(MAX(number), 0) + 1 AS n FROM geo.interventions WHERE site_id = $1`, [siteId])
     const { rows } = await client.query(
-      `INSERT INTO geo.interventions (site_id, number, title, action_type, priority, targets, prompt_keys, plan, expected_outcome, owner_id, target_date, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id, number`,
-      [siteId, n[0].n, title, actionType, priority, targets, promptKeys, text(input.plan, 4000) || null, text(input.expectedOutcome, 1000) || null, ownerId, targetDate, by]
+      `INSERT INTO geo.interventions (site_id, number, title, action_type, priority, targets, prompt_keys, plan, expected_outcome, owner_id, target_date, created_by, brief)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id, number`,
+      [siteId, n[0].n, title, actionType, priority, targets, promptKeys, text(input.plan, 4000) || null, text(input.expectedOutcome, 1000) || null, ownerId, targetDate, by, JSON.stringify(brief)]
     )
     const id = rows[0].id as string
     for (const o of opps) await client.query(`INSERT INTO geo.intervention_opportunities (intervention_id, opportunity_id, site_id, linked_by) VALUES ($1, $2, $3, $4)`, [id, o.id, siteId, by])
@@ -177,6 +206,13 @@ export async function updateDetails(siteId: string, id: string, input: Record<st
   if (!next.title) throw new GeoError("Give the improvement a short title.")
   if (![0, 1, 2].includes(next.priority)) throw new GeoError("Priority is P0, P1 or P2.")
   if (cur.expected_outcome && !next.expected_outcome && cur.status !== "proposed") throw new GeoError("An approved improvement keeps its success signal; change it rather than clear it.")
+  if (input.brief !== undefined) {
+    const brief = cleanBrief(input.brief, cur.brief ?? {})
+    if (JSON.stringify(brief) !== JSON.stringify(cur.brief ?? {})) {
+      await seoDb().query(`UPDATE geo.interventions SET brief = $3, updated_at = NOW() WHERE id = $1 AND site_id = $2`, [id, siteId, JSON.stringify(brief)])
+      await event(seoDb(), siteId, id, "details", { before: { brief: cur.brief }, after: { brief } }, by)
+    }
+  }
   const changed = Object.fromEntries(Object.entries(next).filter(([k, v]) => String(v ?? "") !== String(k === "target_date" ? (cur.target_date ? day(new Date(cur.target_date)) : "") : (cur[k] ?? ""))))
   if (!Object.keys(changed).length) return { changed: [] as string[] }
   const before = Object.fromEntries(Object.keys(changed).map((k) => [k, cur[k] ?? null]))
@@ -272,7 +308,7 @@ export async function setStatus(siteId: string, id: string, input: Record<string
   if (input.reopen === true) {
     if (from !== "closed") throw new GeoError("Only a closed improvement can be reopened.")
     if (!note) throw new GeoError("Say why it is reopened.")
-    await seoDb().query(`UPDATE geo.interventions SET status = 'proposed', updated_at = NOW() WHERE id = $1`, [id])
+    await seoDb().query(`UPDATE geo.interventions SET status = 'proposed', close_decision = NULL, updated_at = NOW() WHERE id = $1`, [id])
     await event(seoDb(), siteId, id, "reopened", { from, to: "proposed", note }, by)
     return { status: "proposed" as Status }
   }
@@ -299,7 +335,22 @@ export async function setStatus(siteId: string, id: string, input: Record<string
     Object.assign(patch, { implemented_at: when, change_summary: summary, revision: text(input.revision, 300) || null, affected_urls: affected, verified_at: null })
     after = { implementedAt: when.toISOString(), changeSummary: summary, revision: patch.revision, affectedUrls: affected }
   }
+  let checks: Awaited<ReturnType<typeof verificationChecks>> | null = null
+  if (to === "closed") {
+    const decision = String(input.closeDecision ?? "")
+    if (!["kept", "extended", "revisit", "rolled_back", "withdrawn"].includes(decision)) throw new GeoError("Choose the decision: keep, extend, revisit, rolled back or withdrawn.")
+    Object.assign(patch, { close_decision: decision })
+    after = { closeDecision: decision }
+  }
   if (to === "verified") {
+    /* The automatic checks run first; a failing check needs the person to confirm, with a reason, that it is wrong. */
+    checks = await verificationChecks(siteId, id)
+    if (checks.live && checks.summary === "fail" && input.override !== true)
+      throw new GeoError(
+        `The automatic checks found a problem: ${checks.pages
+          .flatMap((p) => [...(Object.values(p.checks) as Array<{ state: string; detail: string }>), ...p.cms].filter((c) => c.state === "fail").map((c) => `${p.url.replace(/^https?:\/\/[^/]+/, "") || "/"} — ${c.detail}`))
+          .join("; ")}. Fix it, or confirm it as verified anyway with a reason.`
+      )
     Object.assign(patch, { verified_at: now })
     after = { verifiedAt: now.toISOString() }
   }
@@ -317,7 +368,7 @@ export async function setStatus(siteId: string, id: string, input: Record<string
     if (!b || Math.floor(new Date(b.as_of).getTime() / 60000) > Math.floor(when.getTime() / 60000))
       baseline = await captureSnapshot(siteId, id, "baseline", b ? "The earlier baseline was captured after the change went live" : "No baseline had been captured before the change", by, now, when)
   }
-  if (to === "verified") await captureSnapshot(siteId, id, "verification", note, by, now)
+  if (to === "verified") await captureSnapshot(siteId, id, "verification", note, by, now, undefined, { checks })
   return { status: to, baseline }
 }
 
@@ -350,10 +401,10 @@ export async function refreshBaseline(siteId: string, id: string, reason: unknow
   return captureSnapshot(siteId, id, "baseline", why || "Captured by hand", by, now)
 }
 
-async function captureSnapshot(siteId: string, id: string, milestone: string, reason: string | null, by: string, now: Date, cutoff?: Date) {
+async function captureSnapshot(siteId: string, id: string, milestone: string, reason: string | null, by: string, now: Date, cutoff?: Date, extra?: Record<string, unknown>) {
   const cur = await row(siteId, id)
   const asOf = cutoff ?? now
-  const body = await buildEvidence(siteId, { targets: cur.affected_urls?.length && milestone !== "baseline" ? cur.affected_urls : cur.targets, promptKeys: cur.prompt_keys }, asOf, now)
+  const body = { ...(await buildEvidence(siteId, { targets: cur.affected_urls?.length && milestone !== "baseline" ? cur.affected_urls : cur.targets, promptKeys: cur.prompt_keys }, asOf, now)), ...(extra ?? {}) }
   const retrospective = Boolean(cutoff)
   const versions = { snapshot: SNAPSHOT_VERSION, interventions: INTERVENTIONS_VERSION }
   const client = await seoDb().connect()
@@ -384,7 +435,7 @@ async function captureSnapshot(siteId: string, id: string, milestone: string, re
  * captured (`capturedAt`). Nothing is fetched; it all comes from what OPS already stores. Fields that
  * only exist as current state (page check, IndexNow) say so, so a retrospective baseline is honest.
  */
-export async function buildEvidence(siteId: string, scope: { targets: string[]; promptKeys: string[] }, asOf: Date, capturedAt = new Date()) {
+export async function buildEvidence(siteId: string, scope: { targets: string[]; promptKeys: string[]; runIds?: string[] }, asOf: Date, capturedAt = new Date()) {
   const host = await siteHost(siteId)
   const keys = scope.targets.map((t) => normalizeUrl(t)?.url ?? t)
   return {
@@ -394,7 +445,7 @@ export async function buildEvidence(siteId: string, scope: { targets: string[]; 
     promptKeys: scope.promptKeys,
     pages: await pagesEvidence(siteId, keys, asOf),
     search: await searchEvidence(siteId, keys, asOf),
-    geo: await geoEvidence(siteId, scope.promptKeys, keys, host, asOf),
+    geo: await geoEvidence(siteId, scope.promptKeys, keys, host, asOf, scope.runIds),
   }
 }
 
@@ -503,9 +554,14 @@ async function searchEvidence(siteId: string, keys: string[], asOf: Date) {
   return out
 }
 
-async function geoEvidence(siteId: string, promptKeys: string[], targets: string[], host: string, asOf: Date) {
+async function geoEvidence(siteId: string, promptKeys: string[], targets: string[], host: string, asOf: Date, onlyRuns?: string[]) {
   if (!promptKeys.length) return { observations: [], note: "No questions are linked to this improvement." }
-  const { rows: runs } = await seoDb().query(
+  const { rows: runs } = onlyRuns
+    ? await seoDb().query(
+        `SELECT id, purpose, trigger, observation_window, config, created_at, CASE WHEN trigger = 'capture' THEN 'app' ELSE 'api' END AS cohort FROM geo.runs WHERE site_id = $1 AND id = ANY($2)`,
+        [siteId, onlyRuns]
+      )
+    : await seoDb().query(
     `SELECT DISTINCT ON (config->>'provider', CASE WHEN trigger = 'capture' THEN 'app' ELSE 'api' END)
             id, purpose, trigger, observation_window, config, created_at, CASE WHEN trigger = 'capture' THEN 'app' ELSE 'api' END AS cohort
        FROM geo.runs
@@ -565,6 +621,17 @@ async function geoEvidence(siteId: string, promptKeys: string[], targets: string
       })
       .sort((a, b) => a.promptKey.localeCompare(b.promptKey, "en", { numeric: true }))
     const counted = answers.filter((a) => a.usable)
+    /* Fact claims in these answers, from the latest rule-based analysis of the run (and its retries). */
+    const { rows: an } = await seoDb()
+      .query(`SELECT DISTINCT ON (run_id) id FROM geo.analyses WHERE site_id = $1 AND run_id = ANY($2) AND extractor_version LIKE 'rules-%' ORDER BY run_id, created_at DESC, id DESC`, [siteId, runIds])
+      .catch(() => ({ rows: [] as any[] }))
+    const { rows: cl } = an.length
+      ? await seoDb().query(
+          `SELECT verdict, COUNT(*)::int AS n FROM geo.claims WHERE site_id = $1 AND analysis_id = ANY($2) AND request_id = ANY($3) AND verdict IN ('conflict', 'needs_review') GROUP BY verdict`,
+          [siteId, an.map((a) => a.id), counted.map((a) => a.requestId)]
+        )
+      : { rows: [] as any[] }
+    const claims = an.length ? { conflict: cl.find((x) => x.verdict === "conflict")?.n ?? 0, needsReview: cl.find((x) => x.verdict === "needs_review")?.n ?? 0 } : null
     const c = run.config as RunConfig
     observations.push({
       cohort: run.cohort as "api" | "app",
@@ -577,6 +644,7 @@ async function geoEvidence(siteId: string, promptKeys: string[], targets: string
       window: run.observation_window,
       at: iso(run.created_at),
       fromRetry,
+      claims,
       counts: {
         answers: counted.length,
         planned: answers.length,
@@ -643,6 +711,8 @@ function shape(r: any) {
     affectedUrls: r.affected_urls as string[],
     verifiedAt: iso(r.verified_at),
     rolledBackAt: iso(r.rolled_back_at),
+    brief: (r.brief ?? {}) as Record<string, unknown>,
+    closeDecision: (r.close_decision as string | null) ?? null,
     createdBy: r.created_by as string,
     createdAt: iso(r.created_at)!,
     updatedAt: iso(r.updated_at)!,

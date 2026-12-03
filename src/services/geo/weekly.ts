@@ -5,6 +5,7 @@ import { freshnessView } from "../seo/freshness"
 import { googleCredentials, searchSettings } from "../seo/search-data"
 import { seoDb } from "../seo/db"
 import { alertsView } from "./alerts"
+import { improvementsDigest } from "./intervention-impact"
 import { claimsView, coverageView, opportunitiesView } from "./intel/service"
 import { resolvedSlots } from "./observations"
 import { trendsView } from "./trends"
@@ -175,6 +176,7 @@ export async function weeklyReport(siteId: string, now = new Date()) {
     proposals,
     alerts: alerts.settings.enabled ? alerts.alerts.filter((a) => a.status !== "resolved").map((a) => ({ severity: a.severity, title: a.title, status: a.status })) : null,
     alertPreview: alerts.preview?.map((a) => ({ severity: a.severity, title: a.title })) ?? null,
+    improvements: await improvementsDigest(siteId, now),
     connections: await searchConnections(siteId),
     blockers: await blockers(siteId),
   }
