@@ -6,6 +6,8 @@ import { ingestCrawlerBatch } from "../../../services/seo/crawlers"
 import { isMissingSchema, SeoError } from "../../../services/seo/db"
 import { freshnessView } from "../../../services/seo/freshness"
 import { setSearchSource, syncSource } from "../../../services/seo/search-data"
+import { auditGa4, ga4Settings, ga4Status, importGa4Csv, latestAudit, REPORTS as GA4_REPORTS, saveGa4Settings, setGa4Enabled, syncGa4 } from "../../../services/seo/ga4"
+import { acquisitionView, conversionsView, excludeOrder, exclusionsView, reconciliationView, restoreOrder } from "../../../services/seo/business"
 import { queueContentChange, retryNow, scanNow, submitNow } from "../../../services/seo/indexnow"
 import { muteFinding, saveSite, setSiteEnabled, startRun, unmuteFinding } from "../../../services/seo/monitor"
 
@@ -27,6 +29,18 @@ import { muteFinding, saveSite, setSiteEnabled, startRun, unmuteFinding } from "
  *   search_source   { siteId, source, enabled } turn the daily Google/Bing import on or off
  *   search_sync     { siteId, source }          import now (read-only calls)
  *   crawler_ingest  { site, collector, batch, stats }  daily crawler aggregates from ops/crawler-collector (no opsUserId)
+ *   ga4_status      { siteId }                  settings, connection state, last audit (read-only)
+ *   ga4_settings_save { siteId, settings }      property / stream / measurement IDs (a property change turns the import off)
+ *   ga4_enabled     { siteId, enabled }         daily GA4 import on/off (on needs a passing access check)
+ *   ga4_audit       { siteId }                  read-only access / stream / event check, kept
+ *   ga4_sync        { siteId }                  import now (read-only Data API calls)
+ *   ga4_csv         { siteId, report, csv, note } dated manual file when the API is unavailable
+ *   acquisition     { siteId, days }            6B channels, AI Assistant, sources, landing pages
+ *   conversions     { siteId, days }            6C event counts, corporate enquiries
+ *   reconciliation  { siteId, days }            6C GA4 purchases beside OPS orders
+ *   order_exclusions { siteId }                 the test orders a person excluded (with restores)
+ *   order_exclude   { siteId, displayId, reason } mark one order as a test (never automatic)
+ *   order_restore   { siteId, exclusionId, note } count it again (recorded, nothing deleted)
  */
 
 const UUID = /^[0-9a-f-]{36}$/i
@@ -99,6 +113,45 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
       case "search_sync":
         res.json(await syncSource(siteId(), body.source === "bing" ? "bing" : "google", "manual", opsUserId))
         return
+      case "ga4_status": {
+        const id = siteId()
+        const s = await ga4Settings(id)
+        res.json({ settings: { propertyId: s.propertyId, streamId: s.streamId, measurementId: s.measurementId, enabled: s.enabled, timeZone: s.timeZone, currency: s.currency, verifiedAt: s.verifiedAt }, status: await ga4Status(id), audit: await latestAudit(id), reports: Object.entries(GA4_REPORTS).map(([key, d]) => ({ key, columns: [...d.dims, ...d.metrics].join(","), note: d.note })) })
+        return
+      }
+      case "ga4_settings_save":
+        res.json(await saveGa4Settings(siteId(), (body.settings ?? {}) as Record<string, unknown>, opsUserId))
+        return
+      case "ga4_enabled":
+        res.json(await setGa4Enabled(siteId(), body.enabled, opsUserId))
+        return
+      case "ga4_audit":
+        res.json(await auditGa4(siteId(), opsUserId))
+        return
+      case "ga4_sync":
+        res.json(await syncGa4(siteId(), "manual", opsUserId))
+        return
+      case "ga4_csv":
+        res.json(await importGa4Csv(siteId(), { report: body.report, csv: body.csv, note: body.note }, opsUserId))
+        return
+      case "acquisition":
+        res.json(await acquisitionView(siteId(), Number(body.days ?? 28)))
+        return
+      case "conversions":
+        res.json(await conversionsView(siteId(), Number(body.days ?? 28)))
+        return
+      case "reconciliation":
+        res.json(await reconciliationView(siteId(), Number(body.days ?? 28)))
+        return
+      case "order_exclusions":
+        res.json(await exclusionsView(siteId()))
+        return
+      case "order_exclude":
+        res.json(await excludeOrder(siteId(), { displayId: body.displayId, reason: body.reason }, opsUserId))
+        return
+      case "order_restore":
+        res.json(await restoreOrder(siteId(), String(body.exclusionId ?? ""), body.note, opsUserId))
+        return
       case "connector_key_delete":
         await removeConnectorKey(siteId(), body.connector, opsUserId)
         res.json({ ok: true })
@@ -112,7 +165,7 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
       return
     }
     if (isMissingSchema(e)) {
-      res.status(503).json({ error: String(body.action).startsWith("indexnow") ? "The IndexNow tables are not installed yet (backend migration 1729900000000-IndexNow)." : "The SEO monitor tables are not installed yet (backend migration 1729700000000-SeoMonitor)." })
+      res.status(503).json({ error: String(body.action).startsWith("indexnow") ? "The IndexNow tables are not installed yet (backend migration 1729900000000-IndexNow)." : /^(ga4|acquisition|conversions|reconciliation|order_)/.test(String(body.action)) ? "The GA4 tables are not installed yet (backend migration 1732000000000-Ga4Import)." : "The SEO monitor tables are not installed yet (backend migration 1729700000000-SeoMonitor)." })
       return
     }
     console.error(`[ops/seo] ${body.action}: ${e instanceof Error ? e.message : e}`)

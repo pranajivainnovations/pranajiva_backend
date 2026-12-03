@@ -52,13 +52,18 @@ export function googleCredentials(): { email: string; key: string } | null {
 
 const b64 = (v: string | Buffer) => Buffer.from(v).toString("base64url")
 
-/** An access token for the read-only Search Console scope (RS256 assertion, Node crypto; no new dependency). */
-export async function googleToken(fetcher: Fetch = fetch, now = new Date()): Promise<string> {
+export const SEARCH_CONSOLE_SCOPE = "https://www.googleapis.com/auth/webmasters.readonly"
+/** Sprint 6A: the same service account, read-only Analytics scope (reports and property metadata only). */
+export const ANALYTICS_READONLY_SCOPE = "https://www.googleapis.com/auth/analytics.readonly"
+
+/** An access token for one read-only scope (RS256 assertion, Node crypto; no new dependency). Search Console by default. */
+export async function googleToken(fetcher: Fetch = fetch, now = new Date(), scope: string = SEARCH_CONSOLE_SCOPE): Promise<string> {
+  if (scope !== SEARCH_CONSOLE_SCOPE && scope !== ANALYTICS_READONLY_SCOPE) throw new SeoError("Only the read-only Search Console and Analytics scopes are allowed.")
   const c = googleCredentials()
   if (!c) throw new SeoError("The Google service account is not configured on the backend (SEO_GOOGLE_CLIENT_EMAIL / SEO_GOOGLE_PRIVATE_KEY).")
   const iat = Math.floor(now.getTime() / 1000)
   const head = b64(JSON.stringify({ alg: "RS256", typ: "JWT" }))
-  const body = b64(JSON.stringify({ iss: c.email, scope: "https://www.googleapis.com/auth/webmasters.readonly", aud: "https://oauth2.googleapis.com/token", iat, exp: iat + 600 }))
+  const body = b64(JSON.stringify({ iss: c.email, scope, aud: "https://oauth2.googleapis.com/token", iat, exp: iat + 600 }))
   const sig = createSign("RSA-SHA256").update(`${head}.${body}`).sign(c.key)
   const res = await fetcher("https://oauth2.googleapis.com/token", {
     method: "POST",

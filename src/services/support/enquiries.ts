@@ -37,6 +37,8 @@ export const SUBJECTS = [
   "shipping",
   "technical-support",
   "partnership",
+  "corporate-wellness",
+  "corporate-gifting",
   "feedback",
   "other",
 ] as const

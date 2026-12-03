@@ -26,6 +26,7 @@ import { GEO_TRACKING_SEED_SQL, GEO_TRACKING_SQL } from "./intel/tracking-sql"
 import { GEO_QUERIES_SQL } from "./intel/queries-sql"
 import { SEO_CONNECTORS_SQL } from "../seo/connectors-sql"
 import { SEO_SEARCH_SQL } from "../seo/search-sql"
+import { SEO_GA4_SQL } from "../seo/ga4-sql"
 import { SEO_PAGE_CONTENT_SQL } from "../seo/page-content-sql"
 import { SEO_CRAWLERS_SQL } from "../seo/crawlers-sql"
 import { SEO_FRESHNESS_SQL } from "../seo/freshness-sql"
@@ -81,6 +82,7 @@ export async function rebuild(): Promise<void> {
   await db().query(GEO_PRESENCE_SQL)
   await db().query(GEO_AUTHORITY_SQL)
   await db().query(GEO_READINESS_SQL)
+  await db().query(SEO_GA4_SQL)
 }
 
 /** Between tests: empty the measurements, keep the seeded questions as they were. */

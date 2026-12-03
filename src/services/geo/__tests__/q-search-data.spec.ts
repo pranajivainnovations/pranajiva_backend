@@ -51,7 +51,7 @@ const google = (async (url: string, init?: any) => {
 }) as unknown as typeof fetch
 
 beforeEach(async () => {
-  await db().query(`TRUNCATE seo.index_inspections, seo.search_metric_changes, seo.search_metrics, seo.search_syncs`)
+  await db().query(`TRUNCATE seo.order_exclusions, seo.analytics_audits, seo.analytics_reports, seo.analytics_row_changes, seo.analytics_rows, seo.index_inspections, seo.search_metric_changes, seo.search_metrics, seo.search_syncs`)
   await db().query(`UPDATE seo.sites SET settings = settings - 'search'`)
   await db().query(`DELETE FROM seo.pages WHERE site_id = $1`, [pj])
   await db().query(`INSERT INTO seo.pages (site_id, url, status, in_sitemap) VALUES ($1, 'https://pranajiva.in/', 200, TRUE), ($1, 'https://pranajiva.in/about', 200, TRUE), ($1, 'https://pranajiva.in/cart', 200, FALSE)`, [pj])
