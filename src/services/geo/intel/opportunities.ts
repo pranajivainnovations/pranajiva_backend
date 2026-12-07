@@ -220,6 +220,39 @@ const SYNONYMS: Record<string, string[]> = {
 export const PAGE_CONFIDENCE = 0.5
 export const PAGE_PARTIAL = 0.25
 
+interface PageFields {
+  slug: Set<string>
+  slugJoined: string
+  title: Set<string>
+  desc: Set<string>
+  head: Set<string>
+  body: Set<string>
+  type: ReturnType<typeof pageType>
+}
+const EMPTY = new Set<string>()
+const tok = (s: string) => new Set(s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().split(" ").filter(Boolean).map(stem))
+
+/* A page's word sets, worked out once per page object and reused by every later match against it.
+   The weekly report matches several hundred phrases against the same pages; re-splitting each page's
+   text (up to 3,000 characters) on every call held the event loop long enough to crash the process
+   (7 Dec 2026). Page objects are loaded fresh per request and never changed after loading. */
+const FIELDS = new WeakMap<OppPage, { meta?: PageFields; content?: PageFields }>()
+function pageFields(p: OppPage, content: boolean): PageFields {
+  let e = FIELDS.get(p)
+  if (!e) FIELDS.set(p, (e = {}))
+  if (!e.meta) {
+    let slug = ""
+    try {
+      slug = new URL(p.url).pathname
+    } catch {
+      slug = p.url
+    }
+    e.meta = { slug: tok(slug), slugJoined: slug.toLowerCase(), title: tok(p.title ?? ""), desc: tok(p.description ?? ""), head: EMPTY, body: EMPTY, type: pageType(p.url) }
+  }
+  if (!content) return e.meta
+  return (e.content ??= { ...e.meta, head: tok((p.headings ?? []).join(" ")), body: tok(p.excerpt ?? "") })
+}
+
 export interface PageMatch extends OppPage {
   matched: string[]
   pageType: PageType
@@ -238,30 +271,14 @@ export function matchPages(question: string, pages: OppPage[], category = "produ
   if (!kw.length) return { strong: [], partial: [] }
   const intent = INTENT[category] ?? INTENT.product
   const content = opts.content === true
-  const fields = (p: OppPage) => {
-    const tok = (s: string) => new Set(s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().split(" ").filter(Boolean).map(stem))
-    let slug = ""
-    try {
-      slug = new URL(p.url).pathname
-    } catch {
-      slug = p.url
-    }
-    const slugJoined = slug.toLowerCase()
-    return {
-      slug: tok(slug),
-      slugJoined,
-      title: tok(p.title ?? ""),
-      desc: tok(p.description ?? ""),
-      head: tok(content ? (p.headings ?? []).join(" ") : ""),
-      body: tok(content ? (p.excerpt ?? "") : ""),
-    }
-  }
-  const F = pages.map((p) => ({ p, f: fields(p) }))
-  const has = (f: ReturnType<typeof fields>, k: string, where: "slug" | "title" | "desc" | "head" | "body") =>
-    [k, ...(SYNONYMS[k] ?? [])].some((w) => (w.includes("-") ? where === "slug" && f.slugJoined.includes(w) : f[where].has(stem(w))))
+  const F = pages.map((p) => ({ p, f: pageFields(p, content) }))
+  /* Each keyword's spellings (itself and the site's synonyms), stemmed once per call rather than per page. */
+  const forms = new Map(kw.map((k) => [k, [k, ...(SYNONYMS[k] ?? [])].map((w) => ({ joined: w.includes("-"), w, s: stem(w) }))]))
+  const has = (f: PageFields, k: string, where: "slug" | "title" | "desc" | "head" | "body") =>
+    forms.get(k)!.some(({ joined, w, s }) => (joined ? where === "slug" && f.slugJoined.includes(w) : f[where].has(s)))
   /* Without { content } the head and body sets are empty, so scoring is exactly the metadata-only scoring. */
-  const anywhere = (f: ReturnType<typeof fields>, k: string) => has(f, k, "slug") || has(f, k, "title") || has(f, k, "desc") || has(f, k, "head") || has(f, k, "body")
-  const strength = (f: ReturnType<typeof fields>, k: string) =>
+  const anywhere = (f: PageFields, k: string) => has(f, k, "slug") || has(f, k, "title") || has(f, k, "desc") || has(f, k, "head") || has(f, k, "body")
+  const strength = (f: PageFields, k: string) =>
     has(f, k, "slug") || has(f, k, "title") ? 1 : has(f, k, "head") ? 0.8 : has(f, k, "desc") ? 0.35 : has(f, k, "body") ? 0.25 : 0
   /* Rarity across the site: a word on every page ("ritual", "powder") says less than "beetroot". A
      word on no page at all ("alternatives", "cosmetic") cannot tell pages apart: it is left out of
@@ -275,7 +292,7 @@ export function matchPages(question: string, pages: OppPage[], category = "produ
   const unknownPenalty = Math.pow(0.9, kw.filter((k) => !df.get(k)).length)
   const scored: PageMatch[] = []
   for (const { p, f } of F) {
-    const { type, hub } = pageType(p.url)
+    const { type, hub } = f.type
     if (NEVER.includes(type)) continue
     const matched = kw.filter((k) => anywhere(f, k))
     if (!matched.length) continue
