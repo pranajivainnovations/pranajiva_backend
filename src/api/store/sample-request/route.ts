@@ -27,7 +27,23 @@ import {
  * domain. The email address is captured for when one exists and so OPS can reply by hand. Nothing
  * in the response or on the page promises a message that cannot be sent.
  */
+/**
+ * ── Discontinued (Sprint 7B-B, Dec 2026) ───────────────────────────────────────────────────────
+ * The owner ended free samples because of misuse. New requests are refused here, not only hidden on
+ * the storefront, because the endpoint is public and a cached page or a script can still post to it.
+ * 410 Gone says "this existed and has ended", which is the truth; the stored requests and the OPS
+ * screen that reads them are untouched. Setting SAMPLE_REQUESTS_OPEN=true reopens it without a code
+ * change, should the owner ever bring samples back.
+ */
+const SAMPLE_REQUESTS_DISCONTINUED_MESSAGE =
+  "Free samples have ended. Every PranaJiva product ships free across India, with cash on delivery."
+
 export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<void> {
+  if (process.env.SAMPLE_REQUESTS_OPEN !== "true") {
+    res.status(410).json({ error: SAMPLE_REQUESTS_DISCONTINUED_MESSAGE, code: "sample_requests_discontinued" })
+    return
+  }
+
   const body = (req.body ?? {}) as {
     brand?: string
     name?: string

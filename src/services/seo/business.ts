@@ -280,8 +280,10 @@ export const STAGES: Array<{ key: string; label: string; events: string[] }> = [
   { key: "intent", label: "Shopping intent", events: ["add_to_cart", "view_cart", "begin_checkout"] },
   { key: "checkout", label: "Checkout", events: ["add_shipping_info", "add_payment_info", "purchase"] },
   { key: "lead", label: "Corporate enquiries", events: ["generate_lead"] },
-  { key: "sample", label: "Free-sample requests", events: ["sample_request"] },
 ]
+/* "Free-sample requests" (sample_request) was a stage from 8 Dec 2026 until free samples were discontinued
+   in Sprint 7B-B. It is no longer an active conversion. GA4 history is still imported (TRACKED_EVENTS) and the
+   stored requests stay in support.sample_requests and the OPS Free samples screen. */
 
 export async function conversionsView(siteId: string, days = 28) {
   if (![7, 28, 90].includes(days)) throw new SeoError("Choose 7, 28 or 90 days.")
