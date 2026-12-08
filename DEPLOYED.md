@@ -617,3 +617,19 @@ Do not edit by hand, and do not delete — it is the only record of what is live
 - image:   pranajiva-backend:latest
 - target:  ubuntu@13.62.195.167:/home/ubuntu/pranajiva
 - by:      crossfriend2025
+---
+- when:    2026-12-03 19:04:58 UTC  /  2026-12-04 00:34 IST
+- outcome: SUCCESS
+- commit:  9eff59a (main)
+- tree:    clean
+- image:   pranajiva-backend:latest
+- target:  ubuntu@13.62.195.167:/home/ubuntu/pranajiva
+- by:      crossfriend2025
+---
+- when:    2026-12-07 17:59:11 UTC  /  2026-12-07 23:29 IST
+- outcome: SUCCESS
+- commit:  eb36724 (main)
+- tree:    dirty
+- image:   pranajiva-backend:latest
+- target:  ubuntu@13.62.195.167:/home/ubuntu/pranajiva
+- by:      crossfriend2025

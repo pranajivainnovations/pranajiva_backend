@@ -280,6 +280,7 @@ export const STAGES: Array<{ key: string; label: string; events: string[] }> = [
   { key: "intent", label: "Shopping intent", events: ["add_to_cart", "view_cart", "begin_checkout"] },
   { key: "checkout", label: "Checkout", events: ["add_shipping_info", "add_payment_info", "purchase"] },
   { key: "lead", label: "Corporate enquiries", events: ["generate_lead"] },
+  { key: "sample", label: "Free-sample requests", events: ["sample_request"] },
 ]
 
 export async function conversionsView(siteId: string, days = 28) {

@@ -42,6 +42,9 @@ export const TRACKED_EVENTS = [
   "add_payment_info",
   "purchase",
   "generate_lead",
+  /* A free-sample request the server accepted (storefront app/sample, Sprint 7B Phase 2A, 8 Dec 2026).
+     Kept apart from generate_lead, which OPS reads as a corporate enquiry. */
+  "sample_request",
 ] as const
 
 const SESSION_METRICS = ["sessions", "engagedSessions", "keyEvents", "ecommercePurchases", "purchaseRevenue"]
@@ -638,7 +641,7 @@ export async function auditGa4(siteId: string, by: string, opts: { fetcher?: Fet
       const ev = await runReport(token, s.propertyId, { dims: ["eventName"], metrics: ["eventCount"] }, from28, to, s.streamId, fetcher, sleep)
       const seen = new Map(ev.rows.map((r) => [r.dims[0], r.metrics[0]]))
       result.events = Object.fromEntries(TRACKED_EVENTS.map((e) => [e, seen.get(e) ?? 0]))
-      const missing = TRACKED_EVENTS.filter((e) => !seen.get(e) && e !== "generate_lead")
+      const missing = TRACKED_EVENTS.filter((e) => !seen.get(e) && e !== "generate_lead" && e !== "sample_request")
       add("events", missing.length === 0, missing.length ? `Not seen in the last 28 days: ${missing.join(", ")}` : "Every ecommerce event was seen in the last 28 days.")
       add("lead", seen.get("generate_lead") ? true : null, seen.get("generate_lead") ? `generate_lead seen ${seen.get("generate_lead")} times` : "generate_lead not seen: enquiries are not instrumented (or none were sent).")
     } catch (e) {
