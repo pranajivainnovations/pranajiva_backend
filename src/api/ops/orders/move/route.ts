@@ -31,6 +31,7 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
     status?: string
     opsUserId?: string
     note?: string
+    actorEmail?: string
   }
 
   const VALID: OrderStatus[] = [
@@ -61,6 +62,7 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
       next: body.status as OrderStatus,
       opsUserId: body.opsUserId,
       note: body.note ?? null,
+      actorEmail: body.actorEmail ?? null,
     })
     res.status(200).json(result)
   } catch (error) {

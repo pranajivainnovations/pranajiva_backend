@@ -2,6 +2,8 @@ import { getOrdersDbPool } from "./db"
 import { recordEvent } from "./order"
 import { notifyOrderStatusDetached } from "./notify"
 import { onOrderCancelledDetached, onOrderPaidDetached } from "./growth"
+import { addAttentionNote, checkOrderPayment } from "./attention"
+import { releaseCartCredit } from "../wallet/cart-credit"
 
 /**
  * What ops needs to run an order.
@@ -178,11 +180,14 @@ export async function moveOrderStatus(input: {
   next: OrderStatus
   opsUserId: string
   note?: string | null
+  /** Who pressed it, as a person reads it — kept with a cancellation reason. */
+  actorEmail?: string | null
 }): Promise<{ from: string; to: string }> {
   const db = getOrdersDbPool()
 
   const { rows } = await db.query(
-    `SELECT o.id, o.status, o.brand, o.payment_method, o.payment_status,
+    `SELECT o.id, o.status, o.brand, o.payment_method, o.payment_status, o.display_id,
+            o.razorpay_order_id, o.credit_applied_paise, o.cart_id,
             (SELECT count(*)::int FROM orders.order_items i
               WHERE i.order_id = o.id AND i.baker_id IS NULL) AS unassigned
        FROM orders.orders o WHERE o.id = $1::uuid`,
@@ -215,6 +220,54 @@ export async function moveOrderStatus(input: {
   }
 
   /**
+   * Cancelling a PranaJiva order is a person's decision with a reason, made after asking Razorpay.
+   *
+   * Since 9 Dec 2026 nothing cancels a PranaJiva order automatically, so this is the only way one
+   * is cancelled. The reason is required and kept in the follow-up notes — NOT in order_events,
+   * which the customer's own order page reads. And a payment that landed late (webhook lost or
+   * slow) must not be cancelled underneath the customer, so Razorpay is asked first: if the money
+   * is there the order is marked paid instead and the cancel refused; if Razorpay cannot be
+   * reached the cancel is refused rather than guessed.
+   */
+  const pjCancel = input.next === "cancelled" && rows[0].brand === "pranajiva"
+  const reason = (input.note ?? "").trim()
+  if (pjCancel) {
+    /* Only people named in OPS → Orders → Follow-up settings may cancel. Enforced here as well as in
+       OPS so that no screen or script can go round it, and an EMPTY list denies everyone — nobody
+       is authorised until somebody is named. */
+    const { rows: perm } = await db.query(
+      `SELECT cancel_allowed_emails FROM orders.attention_settings WHERE brand = 'pranajiva'`
+    )
+    const allowedEmails: string[] = (perm[0]?.cancel_allowed_emails ?? []).map((e: string) => e.toLowerCase())
+    const actor = (input.actorEmail ?? "").trim().toLowerCase()
+    if (!actor || !allowedEmails.includes(actor)) {
+      throw new OpsOrderError(
+        "not_authorised",
+        allowedEmails.length
+          ? "Only the people named in the follow-up settings can cancel PranaJiva orders."
+          : "Nobody is authorised to cancel PranaJiva orders yet — name who may in the follow-up settings first.",
+        403
+      )
+    }
+    if (reason.length < 5) {
+      throw new OpsOrderError("reason_required", "Give a reason for cancelling — it is kept with the order.", 400)
+    }
+    if (rows[0].payment_method !== "cod" && rows[0].payment_status !== "paid" && rows[0].razorpay_order_id) {
+      const check = await checkOrderPayment({ orderId: input.orderId, actor: input.actorEmail ?? input.opsUserId })
+      if (check.outcome === "paid") {
+        throw new OpsOrderError(
+          "paid_now",
+          "Razorpay shows this order paid, so it has been marked paid and was not cancelled. If it must still be cancelled, refund it in Razorpay first.",
+          409
+        )
+      }
+      if (check.outcome === "error") {
+        throw new OpsOrderError("reconcile_failed", `Not cancelled — the payment could not be confirmed with Razorpay. ${check.detail}`, 503)
+      }
+    }
+  }
+
+  /**
    * Delivering a cash order is also collecting the money.
    *
    * For COD there is no gateway and no webhook — the payment happens at the door, and the only
@@ -244,7 +297,27 @@ export async function moveOrderStatus(input: {
     throw new OpsOrderError("changed", "Somebody else moved that order. Reload and try again.", 409)
   }
 
-  await recordEvent(db, input.orderId, input.next, input.opsUserId, input.note ?? undefined)
+  /* A PranaJiva cancellation reason is internal; the customer-visible event carries none. */
+  await recordEvent(db, input.orderId, input.next, input.opsUserId, pjCancel ? undefined : (input.note ?? undefined))
+
+  if (pjCancel) {
+    await addAttentionNote(input.orderId, "cancel", `Cancelled. Reason: ${reason}`, input.actorEmail ?? input.opsUserId)
+    await db.query(
+      `INSERT INTO orders.order_attention (order_id, state, resolved_level, updated_by, updated_at)
+       VALUES ($1::uuid, 'resolved', 'critical', $2, NOW())
+       ON CONFLICT (order_id) DO UPDATE SET state = 'resolved', resolved_level = 'critical',
+              updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+      [input.orderId, input.actorEmail ?? input.opsUserId]
+    )
+    /* Credit the customer applied to an order that was never paid goes back to their wallet — what
+       the old sweep did, now done when a person cancels. A paid order's credit was spent. */
+    if (rows[0].payment_status !== "paid" && Number(rows[0].credit_applied_paise) > 0 && rows[0].cart_id) {
+      await releaseCartCredit({
+        cartId: String(rows[0].cart_id),
+        reason: `Order #${rows[0].display_id} was cancelled — credit returned`,
+      })
+    }
+  }
 
   /**
    * The customer hears about it, if there is an approved template for this status.

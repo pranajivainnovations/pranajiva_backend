@@ -27,6 +27,8 @@ export interface RazorpayOrder {
   currency: string
   status: string
   receipt?: string
+  /** How many times the customer tried to pay against this order. */
+  attempts?: number
 }
 
 export class RazorpayError extends Error {

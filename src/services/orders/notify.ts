@@ -65,6 +65,7 @@ export interface NotifyOutcome {
 function orderVariables(row: {
   display_id: unknown
   payable_paise: unknown
+  payment_method?: string | null
   recipient_mobile?: string | null
   address?: { first_name?: string } | null
 }): Record<string, string> {
@@ -75,6 +76,15 @@ function orderVariables(row: {
     order_id: order,
     name: internal ? order : String(row.address?.first_name ?? "there"),
     amount: String(Math.round(Number(row.payable_paise) / 100)),
+    /**
+     * How it is being paid, for a template that registers `##payment##`.
+     *
+     * No approved template uses it yet — the current new-order alert carries number and amount
+     * only — and MSG91 ignores a variable a template did not register, so sending it now changes
+     * nothing until a template that names it is approved (see docs/sprint-7b-c/owner-order-alert.md).
+     * A card alert only ever fires after payment, so "Paid online" is true when it is read.
+     */
+    payment: row.payment_method === "cod" ? "COD" : "Paid online",
   }
 }
 
@@ -102,7 +112,7 @@ export async function notifyOrderStatus(input: {
 
   try {
     const { rows } = await db.query(
-      `SELECT o.id, o.display_id, o.brand, o.payable_paise, o.address,
+      `SELECT o.id, o.display_id, o.brand, o.payable_paise, o.address, o.payment_method,
               c.phone AS customer_phone,
               r.is_enabled, r.template_id, r.recipient_mobile,
               t.provider_template_id, t.label AS template_label,
@@ -191,4 +201,76 @@ export function notifyOrderStatusDetached(input: { orderId: string; status: stri
   void notifyOrderStatus(input).catch(() => {
     /* notifyOrderStatus already logs; this only stops an unhandled rejection. */
   })
+}
+
+/**
+ * Try again for owner alerts that failed, a bounded number of times.
+ *
+ * ── What it picks up ──────────────────────────────────────────────────────────────────────────
+ * Orders that became real (cash: placed; card: paid) while the alert rule was switched on, inside
+ * the last few hours, that have no successful alert and fewer than `maxAttempts` failed ones. That
+ * covers a provider refusal or timeout (a failed row exists) and a send that never got as far as a
+ * row — the process restarting between the order and the detached send.
+ *
+ * ── What it can never pick up ─────────────────────────────────────────────────────────────────
+ * Anything from before the rule was switched on: `enabled_at` is the floor, so turning the alert on
+ * cannot text the owner about historical orders. Anything cancelled since. Anything younger than
+ * `minAgeMinutes`, so the job does not race the first, detached attempt and send twice.
+ *
+ * A successful send still goes through notifyOrderStatus, whose `already_sent` check and unique
+ * index keep "once per order" true however often this runs.
+ */
+export async function retryOpsNewOrderAlerts(input: {
+  maxAttempts?: number
+  windowHours?: number
+  minAgeMinutes?: number
+  backoffMinutes?: number
+  now?: Date
+} = {}): Promise<{ considered: number; retried: number; sent: number }> {
+  const maxAttempts = input.maxAttempts ?? 3
+  const windowHours = input.windowHours ?? 6
+  const minAge = input.minAgeMinutes ?? 2
+  const backoff = input.backoffMinutes ?? 5
+  const now = input.now ?? new Date()
+
+  const { rows } = await getOrdersDbPool().query(
+    `WITH rule AS (
+       SELECT brand, enabled_at FROM orders.notify_rules
+        WHERE status = 'ops_new_order' AND is_enabled AND enabled_at IS NOT NULL
+     ),
+     real AS (
+       SELECT o.id, o.display_id, o.brand,
+              (SELECT max(e.at) FROM orders.order_events e
+                WHERE e.order_id = o.id AND e.status = 'placed') AS real_at
+         FROM orders.orders o
+         JOIN rule r ON r.brand = o.brand
+        WHERE o.status <> 'cancelled'
+          AND (o.payment_method = 'cod' OR o.payment_status = 'paid')
+          AND o.created_at > $1::timestamptz - interval '7 days'
+     )
+     SELECT x.id, x.display_id,
+            (SELECT count(*)::int FROM orders.notifications n
+              WHERE n.order_id = x.id AND n.status = 'ops_new_order' AND NOT n.sent_ok) AS failures,
+            (SELECT max(n.sent_at) FROM orders.notifications n
+              WHERE n.order_id = x.id AND n.status = 'ops_new_order') AS last_try
+       FROM real x
+       JOIN rule r ON r.brand = x.brand
+      WHERE x.real_at >= r.enabled_at
+        AND x.real_at > $1::timestamptz - ($2 || ' hours')::interval
+        AND x.real_at < $1::timestamptz - ($3 || ' minutes')::interval
+        AND NOT EXISTS (SELECT 1 FROM orders.notifications n
+                         WHERE n.order_id = x.id AND n.status = 'ops_new_order' AND n.sent_ok)`,
+    [now, String(windowHours), String(minAge)]
+  )
+
+  let retried = 0
+  let sent = 0
+  for (const r of rows) {
+    if (Number(r.failures) >= maxAttempts) continue
+    if (r.last_try && now.getTime() - new Date(r.last_try).getTime() < backoff * 60_000) continue
+    retried += 1
+    const outcome = await notifyOrderStatus({ orderId: r.id, status: "ops_new_order" })
+    if (outcome.sent) sent += 1
+  }
+  return { considered: rows.length, retried, sent }
 }

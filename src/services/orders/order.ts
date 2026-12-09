@@ -424,17 +424,18 @@ function shape(r: any): PlacedOrder {
  * ── What it will never touch ───────────────────────────────────────────────────────────────────
  * Anything paid. The guard is on payment_status, not on elapsed time, because a slow UPI collect
  * that lands after the cutoff must not have its order cancelled underneath it — markOrderPaid is
- * the authority on whether money arrived, and it always asks Razorpay. *
- * And cash on delivery, ever. A COD order is `awaiting` by design until the parcel is handed over,
- * so "unpaid after 24 hours" is its normal state, not abandonment. Without this guard the sweep
- * cancelled every cash order not dispatched within a day — #1091 (27 Nov) was lost that way, with
- * nobody told. The filter is in both the SELECT and the UPDATE so neither can drift.
+ * the authority on whether money arrived, and it always asks Razorpay.
  *
- * And no PranaJiva order at all, prepaid or cash (owner decision, 9 Dec 2026). A PranaJiva order is
+ * And no PranaJiva order at all, prepaid or cash (owner decision, 9 Dec 2026). The sweep had been
+ * cancelling PranaJiva cash orders not dispatched within a day — #1091 (27 Nov) was lost that way,
+ * with nobody told. The filter is in both the SELECT and the UPDATE so neither can drift. A PranaJiva order is
  * never closed by elapsed time or missing payment; it is surfaced in OPS for a person to follow up,
  * and only a person cancels it. Razorpay's own payment-session expiry and markOrderPaid's
  * reconciliation are untouched — an unpaid PranaJiva order simply stays open until someone acts.
- * CrossFriend keeps the sweep (its wallet-credit release depends on it).
+ * CrossFriend keeps the sweep exactly as it was before 9 Dec, cash on delivery included (its
+ * wallet-credit release depends on it). Commit 8e31901 had briefly also exempted CrossFriend COD;
+ * that was scoped back to PranaJiva only — CrossFriend had never taken a COD order, so nothing
+ * was affected in between.
  */
 export async function cancelAbandonedOrders(input: {
   olderThanHours?: number
@@ -449,7 +450,6 @@ export async function cancelAbandonedOrders(input: {
        FROM orders.orders
       WHERE payment_status = 'awaiting'
         AND status = 'placed'
-        AND payment_method <> 'cod'
         AND brand <> 'pranajiva'
         AND created_at < $1::timestamptz - ($2 || ' hours')::interval`,
     [at, String(hours)]
@@ -473,7 +473,7 @@ export async function cancelAbandonedOrders(input: {
         `UPDATE orders.orders
             SET status = 'cancelled', updated_at = NOW()
           WHERE id = $1::uuid AND payment_status = 'awaiting' AND status = 'placed'
-            AND payment_method <> 'cod' AND brand <> 'pranajiva'`,
+            AND brand <> 'pranajiva'`,
         [order.id]
       )
       if (!rowCount) continue
