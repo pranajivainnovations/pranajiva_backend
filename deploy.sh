@@ -133,11 +133,13 @@ DEPLOY_KEY="${PEM_PATH:-${SSH_KEY:-}}"
 # Refuse to start if the server cannot comfortably hold the incoming image. Checked BEFORE the
 # upload and before anything is stopped, so a failure here costs nothing but a message.
 preflight_disk() {
-  local tarball_bytes free_kb need_kb
+  local tarball_bytes image_bytes free_kb need_kb
   tarball_bytes="$(wc -c < "$TARBALL" 2>/dev/null || echo 0)"
-  # Three times the tarball: the compressed upload, the extracted layers, and headroom for the
-  # previous image to stay in place until the new one is running.
-  need_kb=$(( (tarball_bytes / 1024) * 3 ))
+  # The tarball is gzipped now (~200 MB for a ~740 MB image), so size the check from the image
+  # itself: the compressed upload, plus three times the image for the extracted layers and the
+  # previous image staying in place until the new one is running. Same margin as before gzip.
+  image_bytes="$(docker image inspect -f '{{.Size}}' "${IMAGE_NAME}:latest" 2>/dev/null || echo "$tarball_bytes")"
+  need_kb=$(( tarball_bytes / 1024 + (image_bytes / 1024) * 3 ))
 
   free_kb="$(ssh -i "$DEPLOY_KEY" "$REMOTE_HOST" "df -Pk ${REMOTE_DIR} | tail -1 | awk '{print \$4}'" 2>/dev/null || echo 0)"
 
@@ -161,8 +163,96 @@ preflight_disk() {
 cleanup_server() {
   echo "==> Reclaiming server disk (dangling images + uploaded tarball)..."
   ssh -i "$DEPLOY_KEY" "$REMOTE_HOST" \
-    "rm -f ${REMOTE_DIR}/${TARBALL}; sudo docker image prune -f 2>/dev/null || docker image prune -f" \
+    "rm -f ${REMOTE_DIR}/${TARBALL} ${REMOTE_DIR}/${TARBALL}.part; sudo docker image prune -f 2>/dev/null || docker image prune -f" \
     | tail -3 || echo "    (cleanup skipped — non-fatal)"
+}
+
+# ── Upload with a stall watchdog ──────────────────────────────────────────────
+# 9 Dec 2026: a plain scp of this image sat at ~90 KB/s for over an hour while fresh connections
+# from the same PC to the same server ran at 1.3–3.6 MB/s. The route was fine; that one TCP
+# connection had landed on a lossy path and never recovered. scp has no notion of "too slow", so
+# the deploy just hung. This uploads to a .part file, measures progress on the server every
+# UPLOAD_CHECK_SECS, and if the rate stays under MIN_UPLOAD_KBPS for UPLOAD_SLOW_CHECKS checks in a
+# row it drops the connection and RETRIES THE WHOLE UPLOAD FROM THE BEGINNING on a new connection.
+# scp cannot resume a partial file, so every retry re-sends all of it (at ~200 MB gzipped that is
+# about a minute on a healthy line). The file is renamed into place only after its sha256 matches
+# the local copy, so a truncated or corrupted upload can never be loaded.
+MIN_UPLOAD_KBPS="${MIN_UPLOAD_KBPS:-300}"
+UPLOAD_CHECK_SECS="${UPLOAD_CHECK_SECS:-20}"
+UPLOAD_SLOW_CHECKS="${UPLOAD_SLOW_CHECKS:-3}"
+UPLOAD_ATTEMPTS="${UPLOAD_ATTEMPTS:-3}"
+upload_tarball() {
+  local size local_sha remote_sha attempt pid prev now rate slow waited
+  size="$(wc -c < "$TARBALL")"
+  local_sha="$(sha256sum "$TARBALL" | cut -d' ' -f1)"
+  echo "    $(( size / 1048576 )) MB, sha256 ${local_sha:0:12}…"
+  for attempt in $(seq 1 "$UPLOAD_ATTEMPTS"); do
+    ssh -i "$PEM_PATH" "$REMOTE_HOST" "rm -f ${REMOTE_DIR}/${TARBALL}.part"
+    scp -q -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -i "$PEM_PATH" \
+      "$TARBALL" "${REMOTE_HOST}:${REMOTE_DIR}/${TARBALL}.part" &
+    pid=$!
+    prev=0; slow=0; waited=0
+    while kill -0 "$pid" 2>/dev/null; do
+      sleep "$UPLOAD_CHECK_SECS"; waited=$(( waited + UPLOAD_CHECK_SECS ))
+      kill -0 "$pid" 2>/dev/null || break
+      now="$(ssh -i "$PEM_PATH" "$REMOTE_HOST" "stat -c %s ${REMOTE_DIR}/${TARBALL}.part 2>/dev/null || echo 0" 2>/dev/null || echo "$prev")"
+      rate=$(( (now - prev) / UPLOAD_CHECK_SECS / 1024 ))
+      echo "    attempt ${attempt}: $(( now / 1048576 ))/$(( size / 1048576 )) MB at ${rate} KB/s"
+      if [ "$rate" -lt "$MIN_UPLOAD_KBPS" ]; then slow=$(( slow + 1 )); else slow=0; fi
+      if [ "$slow" -ge "$UPLOAD_SLOW_CHECKS" ]; then
+        echo "    under ${MIN_UPLOAD_KBPS} KB/s for $(( slow * UPLOAD_CHECK_SECS ))s — dropping this connection; retrying the upload from the beginning"
+        kill "$pid" 2>/dev/null || true
+        break
+      fi
+      prev="$now"
+    done
+    if wait "$pid"; then
+      remote_sha="$(ssh -i "$PEM_PATH" "$REMOTE_HOST" "sha256sum ${REMOTE_DIR}/${TARBALL}.part | cut -d' ' -f1")"
+      if [ "$remote_sha" = "$local_sha" ]; then
+        ssh -i "$PEM_PATH" "$REMOTE_HOST" "mv -f ${REMOTE_DIR}/${TARBALL}.part ${REMOTE_DIR}/${TARBALL}"
+        echo "    uploaded and verified (sha256 matches) on attempt ${attempt}"
+        return 0
+      fi
+      echo "    checksum mismatch after upload (got ${remote_sha:0:12}…) — retrying the upload from the beginning"
+    fi
+  done
+  ssh -i "$PEM_PATH" "$REMOTE_HOST" "rm -f ${REMOTE_DIR}/${TARBALL}.part" || true
+  echo "UPLOAD FAILED after ${UPLOAD_ATTEMPTS} attempts. Nothing on the server was changed; the running"
+  echo "service is untouched. Re-run the deploy, or lower MIN_UPLOAD_KBPS if the line is genuinely slow."
+  exit 1
+}
+
+# Keep the image that is running now under a rollback tag before the new one replaces :latest.
+# Without a tag the old image turns dangling on `docker load` and cleanup_server deletes it, leaving
+# no way back. The tag is taken from the image the RUNNING CONTAINER uses (not whatever :latest
+# happens to point at) and named by the commit it was built from, e.g. rollback-8e31901.
+#
+# Order matters: older rollback tags are removed only AFTER the new tag has been confirmed to exist
+# and to point at exactly the running container's image. If that cannot be confirmed, nothing old
+# is removed and the deploy stops before loading anything — the service is untouched. Only the
+# newest ROLLBACK_KEEP rollback tags are kept (each is ~1.7 GB on a 19 GB disk); docker refuses to
+# remove an image a container still uses, so this can never take out a running image.
+ROLLBACK_KEEP="${ROLLBACK_KEEP:-3}"
+tag_rollback() {
+  ssh -i "$PEM_PATH" "$REMOTE_HOST" "
+    img=\$(docker inspect -f '{{.Image}}' ${SERVICE_NAME} 2>/dev/null)
+    if [ -z \"\$img\" ]; then echo '    (no running ${SERVICE_NAME} container — nothing to keep)'; exit 0; fi
+    c=\$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' \"\$img\" | sed -n 's/^BUILD_COMMIT=//p')
+    [ -n \"\$c\" ] && [ \"\$c\" != unknown ] || c=\$(echo \"\$img\" | sed 's/^sha256://' | cut -c1-12)
+    keep=${IMAGE_NAME}:rollback-\$c
+    docker tag \"\$img\" \"\$keep\" || exit 3
+    if [ \"\$(docker image inspect -f '{{.Id}}' \"\$keep\" 2>/dev/null)\" != \"\$img\" ]; then
+      echo \"    could not confirm \$keep points at the running image — keeping every old tag\"; exit 3
+    fi
+    echo \"    running image kept as \$keep (verified)\"
+    docker image ls ${IMAGE_NAME} --format '{{.CreatedAt}}|{{.Tag}}' | grep '|rollback-' | grep -v \"|rollback-\$c\\$\" \
+      | sort -r | tail -n +${ROLLBACK_KEEP} | cut -d'|' -f2 |
+      while read t; do docker rmi ${IMAGE_NAME}:\$t >/dev/null 2>&1 && echo \"    removed old ${IMAGE_NAME}:\$t\"; done
+    true
+  " || {
+    echo "STOPPING: could not keep the running image as a rollback. Nothing was loaded or restarted."
+    exit 1
+  }
 }
 SKIP_MIGRATIONS="${SKIP_MIGRATIONS:-0}"
 
@@ -179,8 +269,10 @@ docker build --no-cache \
   --build-arg "BUILD_TREE=${BUILD_TREE}" \
   --build-arg "BUILD_TIME=${BUILD_TIME}" \
   -t "${IMAGE_NAME}:latest" .
-echo "==> [2/6] Saving image to ${TARBALL}..."
-docker save -o "$TARBALL" "${IMAGE_NAME}:latest"
+echo "==> [2/6] Saving image to ${TARBALL} (gzip)..."
+# gzip -1: ~740 MB of tar becomes ~200 MB in a few seconds. Before 9 Dec 2026 this was a plain tar
+# despite the .tgz name. `docker load -i` reads gzip directly, so nothing changes on the server.
+docker save "${IMAGE_NAME}:latest" | gzip -1 > "$TARBALL"
 
 echo "==> Checking the server has room for this image..."
 preflight_disk
@@ -202,9 +294,10 @@ ssh -i "$PEM_PATH" "$REMOTE_HOST" "test -f ${REMOTE_DIR}/docker-compose.yml && t
 # copy can legitimately differ, and clobbering the server's version breaks a running production
 # service in a way that is invisible until it restarts. When compose genuinely needs a new variable,
 # edit the server copy once, by hand, and add the variable to its .env in the same sitting.
-scp -i "$PEM_PATH" "$TARBALL" "${REMOTE_HOST}:${REMOTE_DIR}/"
+upload_tarball
 
 echo "==> [4/6] Loading image on the server..."
+tag_rollback
 ssh -i "$PEM_PATH" "$REMOTE_HOST" "cd ${REMOTE_DIR} && docker load -i ${TARBALL}"
 
 if [ "$SKIP_MIGRATIONS" = "1" ]; then

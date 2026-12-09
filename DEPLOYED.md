@@ -649,3 +649,12 @@ Do not edit by hand, and do not delete — it is the only record of what is live
 - image:   pranajiva-backend:latest
 - target:  ubuntu@13.62.195.167:/home/ubuntu/pranajiva
 - by:      crossfriend2025
+---
+- when:    2026-12-09 01:56:33 UTC  /  2026-12-09 07:26 IST
+- outcome: SUCCESS
+- commit:  8e31901 (main)
+- tree:    clean
+- image:   pranajiva-backend:latest
+- target:  ubuntu@13.62.195.167:/home/ubuntu/pranajiva
+- by:      crossfriend2025
+- note:    manual finish — release.sh scp stalled at ~90 KB/s and was aborted; same built image re-sent gzipped (198 MB, sha256 verified), loaded, migrations (none pending), recreated. rollback tag: rollback-0a62084
