@@ -658,3 +658,11 @@ Do not edit by hand, and do not delete — it is the only record of what is live
 - target:  ubuntu@13.62.195.167:/home/ubuntu/pranajiva
 - by:      crossfriend2025
 - note:    manual finish — release.sh scp stalled at ~90 KB/s and was aborted; same built image re-sent gzipped (198 MB, sha256 verified), loaded, migrations (none pending), recreated. rollback tag: rollback-0a62084
+---
+- when:    2026-12-09 03:20:24 UTC  /  2026-12-09 08:50 IST
+- outcome: SUCCESS
+- commit:  887c163 (main)
+- tree:    clean
+- image:   pranajiva-backend:latest
+- target:  ubuntu@13.62.195.167:/home/ubuntu/pranajiva
+- by:      crossfriend2025
