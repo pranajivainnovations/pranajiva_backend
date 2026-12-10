@@ -6,6 +6,29 @@ import {
   sampleRequestsReady,
   type Brand,
 } from "../../../services/support/sample-requests"
+import {
+  listOpenCampaigns,
+  myCampaignRequests,
+  requestCampaignSample,
+} from "../../../services/support/sample-campaigns"
+
+/**
+ * GET /store/sample-request — the free-sample campaigns open right now (Controlled Free Samples),
+ * and, for a signed-in customer, their own campaign requests. Public; no counts, no personal data
+ * beyond the caller's own rows.
+ */
+export async function GET(req: MedusaRequest, res: MedusaResponse): Promise<void> {
+  try {
+    const campaigns = await listOpenCampaigns()
+    const customerId = req.user?.customer_id
+    const mine = customerId ? await myCampaignRequests(customerId) : []
+    res.json({ campaigns, mine })
+  } catch (error) {
+    console.error("[store/sample-request GET]", error)
+    /* Fail closed and quiet: the page shows its product guidance, which is the right fallback. */
+    res.json({ campaigns: [], mine: [] })
+  }
+}
 
 /**
  * POST /store/sample-request — ask for a free sample sachet.
@@ -39,6 +62,42 @@ const SAMPLE_REQUESTS_DISCONTINUED_MESSAGE =
   "Free samples have ended. Every PranaJiva product ships free across India, with cash on delivery."
 
 export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<void> {
+  /* Controlled Free Samples: a request naming a campaign is decided by that campaign's own rules
+     (state, dates, products, caps, one per verified mobile), not by the old open/closed switch. */
+  const raw = (req.body ?? {}) as Record<string, unknown>
+  if (typeof raw.campaignId === "string" && raw.campaignId) {
+    try {
+      const result = await requestCampaignSample({
+        campaignId: raw.campaignId,
+        productHandle: raw.productHandle as string,
+        customerId: req.user?.customer_id ?? null,
+        name: raw.name as string,
+        addressLine1: raw.addressLine1 as string,
+        addressLine2: raw.addressLine2 as string,
+        landmark: raw.landmark as string,
+        city: raw.city as string,
+        state: raw.state as string,
+        pincode: raw.pincode as string,
+        email: raw.email as string,
+        marketingOptIn: Boolean(raw.marketingOptIn),
+      })
+      res.status(result.existing ? 200 : 201).json({
+        sampleRequest: result,
+        message: result.existing
+          ? "You have already requested a sample in this offer — here is your request."
+          : "Thank you — your sample request is in. We post these in weekly batches.",
+      })
+    } catch (error) {
+      if (error instanceof SampleRequestError) {
+        res.status(error.status).json({ error: error.message, code: error.code })
+        return
+      }
+      console.error("[store/sample-request POST campaign]", error)
+      res.status(500).json({ error: "Something went wrong and your request was not saved. Please try again.", code: "unexpected" })
+    }
+    return
+  }
+
   if (process.env.SAMPLE_REQUESTS_OPEN !== "true") {
     res.status(410).json({ error: SAMPLE_REQUESTS_DISCONTINUED_MESSAGE, code: "sample_requests_discontinued" })
     return
