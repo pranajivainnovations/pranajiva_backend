@@ -29,9 +29,9 @@ import { queueProductChange } from "../../../../services/seo/indexnow"
  * not be able to rename a cake.
  */
 
-type Action = "create" | "update" | "archive" | "restore" | "setImages" | "setPrice"
+type Action = "create" | "update" | "archive" | "restore" | "setImages" | "setPrice" | "addVariant" | "setWeight"
 
-const ACTIONS: Action[] = ["create", "update", "archive", "restore", "setImages", "setPrice"]
+const ACTIONS: Action[] = ["create", "update", "archive", "restore", "setImages", "setPrice", "addVariant", "setWeight"]
 
 /** Medusa's own statuses. `published` is the only one the storefront shows. */
 const STATUSES = ["draft", "proposed", "published", "rejected"]
@@ -56,6 +56,8 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
   try {
     /* What the public page looked like before, for IndexNow (see notifySearch below). */
     const productId = await productIdOf(action, body, manager)
+    /* A product in a measurement window cannot change at all (pranajiva.product_controls.save_hold). */
+    if (action !== "create") await assertNotHeld(manager, productId)
     const before = productId ? await publicState(manager, productId) : null
 
     let result: Record<string, any>
@@ -75,6 +77,12 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
         break
       case "setPrice":
         result = await setPrice(body, manager)
+        break
+      case "addVariant":
+        result = await addVariant(req, body, productService, manager)
+        break
+      case "setWeight":
+        result = await setWeight(req, body, manager)
         break
     }
     res.status(200).json(result)
@@ -98,7 +106,7 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
  */
 async function productIdOf(action: Action, body: Record<string, any>, manager: EntityManager): Promise<string | null> {
   if (action === "create") return null
-  if (action === "setPrice") {
+  if (action === "setPrice" || action === "setWeight") {
     const r = await manager
       .query(`SELECT product_id FROM product_variant WHERE id = $1 AND deleted_at IS NULL`, [String(body.variantId ?? "")])
       .catch(() => [])
@@ -153,6 +161,29 @@ async function assertOurs(manager: EntityManager, productId: string): Promise<Re
     throw new Error("That product does not belong to PranaJiva.")
   }
   return row
+}
+
+/**
+ * Refuses any write to a product whose record is held for a measurement window.
+ *
+ * The hold lives in pranajiva.product_controls (migration CatalogueControls1732700000000), the same
+ * row OPS reads to show the editor as read-only. Fails closed: if the table is missing, the release
+ * was shipped ahead of its migration, and writing to a protected product by accident is worse than
+ * a clear refusal.
+ */
+async function assertNotHeld(manager: EntityManager, productId: string | null): Promise<void> {
+  if (!productId) return
+  const ready = await manager.query(`SELECT to_regclass('pranajiva.product_controls')::text AS t`)
+  if (!ready[0]?.t) {
+    throw new Error("Catalogue controls are not set up on this server yet. Apply the CatalogueControls migration first.")
+  }
+  const rows = await manager.query(
+    `SELECT save_hold FROM pranajiva.product_controls WHERE product_id = $1 AND save_hold IS NOT NULL`,
+    [productId]
+  )
+  if (rows.length) {
+    throw new Error(`This product is held for measurement, so it cannot be changed: ${rows[0].save_hold}`)
+  }
 }
 
 /** Lowercase, hyphenated, no leading or trailing hyphen — the shape every existing handle has. */
@@ -412,6 +443,118 @@ async function setPrice(
   })
 
   return { variantId, amount }
+}
+
+/* ── Sizes and packed weight ────────────────────────────────────────────────────────────────── */
+
+/** Packed weight in grams, as Medusa stores it on the variant: what the parcel weighs, not the net fill. */
+export function parseWeightGrams(raw: unknown): number | null {
+  const text = String(raw ?? "").trim()
+  if (text === "") return null
+  const grams = Number(text)
+  if (!Number.isFinite(grams) || !Number.isInteger(grams) || grams <= 0 || grams > 50000) {
+    throw new Error("Packed weight must be a whole number of grams between 1 and 50000.")
+  }
+  return grams
+}
+
+/**
+ * A second (or further) size of an existing product, through Medusa's own variant service so its
+ * events fire exactly as an admin-created size would.
+ *
+ * The size gets a SKU and a default INR price at once, because the Merchant feed holds back a size
+ * without either and the cart cannot sell one without a price. Stock tracking copies the product's
+ * existing sizes, so a new size never quietly behaves differently from its siblings; a tracked size
+ * starts with the stock given here (0 by default, which reads as out of stock until stock is added).
+ * The product's status is not touched: a size added to a draft stays draft.
+ */
+async function addVariant(
+  req: MedusaRequest,
+  body: Record<string, any>,
+  productService: any,
+  manager: EntityManager
+): Promise<{ id: string; variantId: string }> {
+  const id = String(body.productId ?? "")
+  if (!id) throw new Error("productId is required.")
+  await assertOurs(manager, id)
+
+  const title = String(body.title ?? "").trim()
+  if (!title) throw new Error("Name the size, e.g. “250 g Refill”.")
+  if (title.length > 80) throw new Error("Keep the size name under 80 characters.")
+
+  const sku = String(body.sku ?? "").trim()
+  if (!sku) throw new Error("A SKU is required. Google Shopping leaves out a size without one.")
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$/.test(sku)) {
+    throw new Error("A SKU is 2–64 letters, digits, dots, hyphens or underscores.")
+  }
+
+  const rupees = Number(body.priceRupees)
+  if (!Number.isFinite(rupees) || rupees <= 0) throw new Error("A price in rupees is required, and must be above zero.")
+
+  const weight = parseWeightGrams(body.weightGrams)
+
+  const stockText = String(body.stock ?? "").trim()
+  const stock = stockText === "" ? 0 : Number(stockText)
+  if (!Number.isInteger(stock) || stock < 0 || stock > 1000000) throw new Error("Stock must be a whole number, 0 or more.")
+
+  const skuClash = await manager.query(
+    `SELECT 1 FROM product_variant WHERE lower(sku) = lower($1) AND deleted_at IS NULL LIMIT 1`,
+    [sku]
+  )
+  if (skuClash.length) throw new Error(`The SKU “${sku}” is already used by another size.`)
+
+  const product = await productService.withTransaction(manager).retrieve(id, { relations: ["options", "variants"] })
+  const variants: any[] = (product.variants ?? []).filter((v: any) => !v.deleted_at)
+  if (variants.some((v) => String(v.title ?? "").trim().toLowerCase() === title.toLowerCase())) {
+    throw new Error(`This product already has a size called “${title}”.`)
+  }
+  const optionId = product.options?.[0]?.id
+  if (!optionId) throw new Error("This product has no size option to add to. Add the first size in Medusa’s admin.")
+  if ((product.options ?? []).length > 1) {
+    throw new Error("This product varies along more than one option; add sizes in Medusa’s admin.")
+  }
+
+  const sibling = variants[0]
+  const manageInventory = sibling ? sibling.manage_inventory !== false : false
+  const productVariantService: any = req.scope.resolve("productVariantService")
+
+  const created = await manager.transaction(async (tm) =>
+    productVariantService.withTransaction(tm).create(id, {
+      title,
+      sku,
+      manage_inventory: manageInventory,
+      allow_backorder: sibling ? Boolean(sibling.allow_backorder) : false,
+      inventory_quantity: manageInventory ? stock : 0,
+      variant_rank: variants.length,
+      ...(weight === null ? {} : { weight }),
+      options: [{ option_id: optionId, value: title }],
+      prices: [{ currency_code: "inr", amount: Math.round(rupees * 100) }],
+    })
+  )
+
+  return { id, variantId: created.id }
+}
+
+/** The packed (shipping) weight of one size, or clear it with an empty value. */
+async function setWeight(
+  req: MedusaRequest,
+  body: Record<string, any>,
+  manager: EntityManager
+): Promise<{ variantId: string; weight: number | null }> {
+  const variantId = String(body.variantId ?? "")
+  if (!variantId) throw new Error("variantId is required.")
+  const weight = parseWeightGrams(body.weightGrams)
+
+  const owner = await manager.query(
+    `SELECT product_id FROM product_variant WHERE id = $1 AND deleted_at IS NULL`,
+    [variantId]
+  )
+  if (!owner.length) throw new Error("That variant does not exist.")
+  await assertOurs(manager, owner[0].product_id)
+
+  const productVariantService: any = req.scope.resolve("productVariantService")
+  await manager.transaction(async (tm) => productVariantService.withTransaction(tm).update(variantId, { weight }))
+  return { variantId, weight }
 }
 
 /** Medusa ids are prefixed ULID-ish strings; this only has to be unique and collision-safe. */
