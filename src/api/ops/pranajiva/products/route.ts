@@ -6,6 +6,7 @@ import {
   OPS_SERVICE_KEY_HEADER,
 } from "../../../../services/baker-portal/ops-service-auth"
 import { queueProductChange } from "../../../../services/seo/indexnow"
+import { afterProductChange, carryForwardRenames } from "../../../../services/pranajiva/ingredient-links"
 
 /**
  * Catalogue writes for the PranaJiva products screen in OPS.
@@ -59,6 +60,11 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
     /* A product in a measurement window cannot change at all (pranajiva.product_controls.save_hold). */
     if (action !== "create") await assertNotHeld(manager, productId)
     const before = productId ? await publicState(manager, productId) : null
+    /* The ingredient lines before an edit, so a renamed line keeps its guide link (Phase B). */
+    const linesBefore =
+      action === "update" && productId && body.metadata?.ingredients !== undefined
+        ? (await manager.query(`SELECT metadata->'ingredients' AS i FROM product WHERE id = $1`, [productId]).catch(() => []))[0]?.i ?? null
+        : null
 
     let result: Record<string, any>
     switch (action) {
@@ -67,6 +73,15 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
         break
       case "update":
         result = await update(body, productService, manager)
+        if (linesBefore) {
+          result.carriedLinks = await carryForwardRenames(manager, result.id, linesBefore, body.metadata.ingredients, {
+            id: typeof body.actor?.id === "string" && /^[0-9a-f-]{36}$/i.test(body.actor.id) ? body.actor.id : null,
+            name: String(body.actor?.name ?? body.actor?.email ?? "catalogue editor"),
+          }).catch((e) => {
+            console.error(`[ops/pranajiva/products] link carry-forward: ${e instanceof Error ? e.message : e}`)
+            return []
+          })
+        }
         break
       case "archive":
       case "restore":
@@ -129,9 +144,12 @@ async function notifySearch(
 ): Promise<void> {
   if (!productId) return
   try {
-    await queueProductChange("pranajiva", before, await publicState(manager, productId))
+    const after = await publicState(manager, productId)
+    await queueProductChange("pranajiva", before, after)
+    /* Live, gone or re-addressed: every guide this product is linked to lists it differently now. */
+    await afterProductChange(manager, productId, before, after)
   } catch {
-    /* queueProductChange logs its own failures; nothing here may surface to the editor. */
+    /* Logged by the hooks themselves where they can; nothing here may surface to the editor. */
   }
 }
 
@@ -236,6 +254,16 @@ async function create(
     .query(`SELECT id FROM shipping_profile WHERE type = 'default' LIMIT 1`)
     .then((r: any[]) => r[0] ?? null)
 
+  /* The store API lists only products in a sales channel, so a product created without one is
+     invisible on pranajiva.in however it is published. Resolved before creating, so a missing or
+     ambiguous channel refuses the create instead of leaving an invisible product behind. */
+  const channels: Array<{ id: string }> = await manager.query(
+    `SELECT id FROM sales_channel WHERE lower(name) = 'pranajiva' AND deleted_at IS NULL AND is_disabled = false`
+  )
+  if (channels.length !== 1) {
+    throw new Error(`Expected one PranaJiva sales channel, found ${channels.length}. Nothing was created.`)
+  }
+
   const created = await productService.withTransaction(manager).create({
     title,
     handle,
@@ -264,6 +292,16 @@ async function create(
       },
     ],
   })
+
+  try {
+    await req.scope.resolve("salesChannelService").withTransaction(manager).addProducts(channels[0].id, [created.id])
+  } catch (e) {
+    throw new Error(
+      `The product was created (${handle}) but could not be added to the PranaJiva sales channel, so the site will not show it: ${
+        e instanceof Error ? e.message : e
+      }`
+    )
+  }
 
   return { id: created.id, handle }
 }

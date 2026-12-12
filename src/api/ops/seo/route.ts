@@ -9,7 +9,7 @@ import { setSearchSource, syncSource } from "../../../services/seo/search-data"
 import { auditGa4, ga4Settings, ga4Status, importGa4Csv, latestAudit, REPORTS as GA4_REPORTS, saveGa4Settings, setGa4Enabled, syncGa4 } from "../../../services/seo/ga4"
 import { acquisitionView, conversionsView, excludeOrder, exclusionsView, reconciliationView, restoreOrder } from "../../../services/seo/business"
 import { addAlias, addWatch, archiveWatch, clustersView, competitorGaps, contentMap, decayView, discover, importDemand, internalLinks, keywordHistory, overlapView, performanceView, removeAlias, retireCluster, reviewCandidate, saveCluster, updateWatch, watchlistView } from "../../../services/seo/keywords"
-import { queueContentChange, retryNow, scanNow, submitNow } from "../../../services/seo/indexnow"
+import { queueContentChange, queueLinkChange, retryNow, scanNow, submitNow } from "../../../services/seo/indexnow"
 import { muteFinding, saveSite, setSiteEnabled, startRun, unmuteFinding } from "../../../services/seo/monitor"
 
 /**
@@ -102,6 +102,10 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
         return
       case "indexnow_content":
         res.json(await queueContentChange(String(body.site ?? ""), Array.isArray(body.items) ? body.items : []))
+        return
+      case "indexnow_links":
+        /* Approved ingredient-link changes from OPS (Sprint 8 Phase B): product pages and guides. */
+        res.json(await queueLinkChange(String(body.site ?? ""), Array.isArray(body.items) ? body.items : []))
         return
       case "indexnow_scan":
         res.json(await scanNow(siteId(), opsUserId))

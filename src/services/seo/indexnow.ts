@@ -189,6 +189,43 @@ export async function queueContentChange(
   return { queued: await queueUrls(site, clean, { settleMs: PRODUCT_SETTLE_MS, source: "cms" }) }
 }
 
+/**
+ * The publication hook for product ↔ ingredient-guide links (Sprint 8 Phase B): an approved link
+ * change, a renamed ingredient line, or a product going live or leaving changes the rendered links
+ * on product pages and guides. Paths only, and only /shop/<handle> and /ingredients/<slug>; and only
+ * pages the last sitemap scan listed, so a draft guide or a product that is not live is never sent.
+ * Removing a link is "updated": the page stays, its links changed. Never throws.
+ */
+export async function queueLinkChange(
+  siteSlug: string,
+  items: Array<{ path: string; reason: string }>
+): Promise<{ queued: number; skipped: string[] }> {
+  try {
+    const site = await loadSite({ slug: siteSlug })
+    if (!site || !site.enabled || !keyOf(site)) return { queued: 0, skipped: items.map((i) => String(i?.path)) }
+    const shaped = items
+      .filter((i) => typeof i?.path === "string" && /^\/(shop|ingredients)\/[a-z0-9][a-z0-9-]*$/.test(i.path))
+      .slice(0, 50)
+    const absolute = shaped.map((i) => eligible(site, i.path))
+    const { rows } = await seoDb().query(
+      `SELECT url FROM seo.indexnow_urls WHERE site_id = $1 AND in_sitemap AND url = ANY($2::text[])`,
+      [site.id, absolute.filter(Boolean)]
+    )
+    const listed = new Set(rows.map((r: { url: string }) => r.url))
+    const send = shaped.filter((_, n) => absolute[n] && listed.has(absolute[n]!))
+    const skipped = items.map((i) => String(i?.path)).filter((p) => !send.some((s) => s.path === p))
+    const queued = await queueUrls(
+      site,
+      send.map((i) => ({ url: i.path, reason: "updated" as Reason })),
+      { settleMs: PRODUCT_SETTLE_MS, source: "ingredient-links" }
+    )
+    return { queued, skipped }
+  } catch (e) {
+    console.error(`[indexnow] link hook: ${e instanceof Error ? e.message : e}`)
+    return { queued: 0, skipped: items.map((i) => String(i?.path)) }
+  }
+}
+
 /* ── the sitemap diff ────────────────────────────────────────────────────────────────────────── */
 
 export interface ScanResult {
