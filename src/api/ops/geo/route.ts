@@ -10,7 +10,7 @@ import { cancelRun, runGeo } from "../../../services/geo/runner"
 import { sourceDetail, sourceReview } from "../../../services/geo/source-review"
 import { distributionView, linkAsset, unlinkAsset } from "../../../services/geo/distribution"
 import { addExternalStep, confirmExternal, externalProposals, externalSteps } from "../../../services/geo/external-work"
-import { addReadinessItem, readinessHistory, readinessView, retireReadinessItem, updateReadinessItem } from "../../../services/geo/readiness"
+import { addReadinessItem, readinessHistory, readinessView, recordFindings, retireReadinessItem, updateReadinessItem } from "../../../services/geo/readiness"
 import { addConnected, checkPresence, correctPresence, createPresence, exportCsv, importCsv, presenceDetail, presenceView, previewCsv, setPresenceStatus, updatePresence } from "../../../services/geo/presence"
 import { listExtractions, previewExtraction, runExtractions, saveAiSettings, startExtraction } from "../../../services/geo/intel/ai-extract"
 import {
@@ -110,6 +110,8 @@ import { isMissingSchema } from "../../../services/seo/db"
  *   readiness_update      { siteId, itemId, ownerId?, dueOn?, nextAction?, boardTaskId?, note?, link?, priority?, status? (manual items), statusDetail?, changeNote? }
  *   readiness_add         { siteId, area, title, priority?, status?, statusDetail?, ownerId?, dueOn?, nextAction?, boardTaskId?, note?, link? }
  *   readiness_retire      { siteId, itemId, note }  — person-added items only
+ *   readiness_findings    { siteId, family: "content_gaps", findings: [{ key, title, status, priority, detail, nextAction, link }] }
+ *                         — the complete current set from OPS (Sprint 8 Phase C); advisory, nothing is sent
  *   facts           { siteId }                                       facts, snapshots
  *   fact_save       { siteId, key, type, label, value, status, scope?, keywords?, sourceUrl?, sourceNote?, asOf? }
  *   facts_import    { siteId }                                       products, prices, shipping from the site's own feed
@@ -375,6 +377,9 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
         return
       case "readiness_retire":
         res.json(await retireReadinessItem(id("siteId", "siteId"), id("itemId", "The item"), body.note, opsUserId))
+        return
+      case "readiness_findings":
+        res.json(await recordFindings(id("siteId", "siteId"), body.family, body.findings, opsUserId))
         return
       case "facts":
         res.json(await factsView(id("siteId", "siteId")))

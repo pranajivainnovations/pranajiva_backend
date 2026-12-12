@@ -22,13 +22,18 @@ import { searchConnections } from "./weekly"
  *   manual items   operational dependencies nothing can detect (future integrations, outside steps):
  *                  a person sets the status too.
  *
+ *   findings       Sprint 8 Phase C: items worked out by another screen and recorded here in one family
+ *                  (recordFindings) — first, PranaJiva content gaps from OPS. One item per finding key;
+ *                  a finding no longer reported is marked completed, and comes back if it reappears.
+ *                  Advisory: the status is the finder's; people add owner, due date, note and Board task.
+ *
  * Every status change (worked out or set) and every edit is appended to geo.readiness_events. No
  * provider is called, nothing is sent, and no background worker is added: a status change is noticed
  * when the page or the weekly report is opened.
  */
 
 export const READINESS_VERSION = "readiness-v1"
-export const STATUSES = ["completed", "in_progress", "pending", "blocked", "scheduled", "deferred"] as const
+export const STATUSES = ["completed", "in_progress", "pending", "blocked", "scheduled", "deferred", "unknown"] as const
 export type ReadinessStatus = (typeof STATUSES)[number]
 const UNRESOLVED: ReadinessStatus[] = ["pending", "blocked"]
 const SYSTEM = "system:readiness"
@@ -614,7 +619,7 @@ export interface ReadinessItem {
   updatedAt: string | null
 }
 
-const ORDER: Record<ReadinessStatus, number> = { blocked: 0, pending: 1, in_progress: 2, scheduled: 3, deferred: 4, completed: 5 }
+const ORDER: Record<ReadinessStatus, number> = { blocked: 0, pending: 1, unknown: 2, in_progress: 3, scheduled: 4, deferred: 5, completed: 6 }
 
 export async function readinessView(siteId: string, now = new Date()) {
   await sync(siteId, now)
@@ -642,7 +647,7 @@ export async function readinessView(siteId: string, now = new Date()) {
       owner: r.owner_id ? { id: r.owner_id, name: r.owner_name ?? "Former user" } : null,
       dueOn,
       overdue: !!dueOn && dueOn < today && r.status !== "completed" && r.status !== "deferred",
-      nextAction: r.next_action ?? def?.nextAction ?? null,
+      nextAction: r.next_action ?? def?.nextAction ?? r.default_next_action ?? null,
       nextActionIsDefault: !r.next_action,
       link: r.link_path,
       board: r.board_task_id ? ((await boardTask(r.board_task_id)) ?? { id: r.board_task_id, missing: true as const }) : null,
@@ -712,7 +717,7 @@ export async function updateReadinessItem(siteId: string, itemId: string, input:
   let status: ReadinessStatus | null = null
   if (input.status !== undefined && input.status !== row.status) {
     if (row.source === "derived") throw new GeoError("This status is worked out from its source; change it there.")
-    if (!STATUSES.includes(input.status as ReadinessStatus)) throw new GeoError("Choose a status.")
+    if (!STATUSES.includes(input.status as ReadinessStatus) || input.status === "unknown") throw new GeoError("Choose a status.")
     status = input.status as ReadinessStatus
   }
   const note = text(input.changeNote, 1000) || null
@@ -767,7 +772,7 @@ export async function addReadinessItem(siteId: string, input: Record<string, unk
   const title = text(input.title, 200)
   if (!area || !title) throw new GeoError("Give the area and what is pending.")
   const status = (input.status ?? "pending") as ReadinessStatus
-  if (!STATUSES.includes(status)) throw new GeoError("Choose a status.")
+  if (!STATUSES.includes(status) || status === "unknown") throw new GeoError("Choose a status.")
   const detail = text(input.statusDetail, 300) || null
   if ((status === "blocked" || status === "deferred") && !detail) throw new GeoError("Say why it is blocked or deferred.")
   const priority = checkPriority(input.priority ?? 1)
@@ -800,4 +805,126 @@ export async function retireReadinessItem(siteId: string, itemId: string, note: 
   await seoDb().query(`UPDATE geo.readiness_items SET retired_at = NOW(), retired_by = $3 WHERE id = $1 AND site_id = $2`, [itemId, siteId, by])
   await event(siteId, itemId, "retired", { status: cur[0].status }, null, why, by)
   return { id: itemId }
+}
+
+/* ---------- findings recorded by another screen (Sprint 8 Phase C) ---------- */
+
+/** Each family: the key prefix its items use, the site it belongs to and the statuses a finder may report. */
+const FAMILIES: Record<string, { prefix: string; site: string; area: string; actor: string }> = {
+  content_gaps: { prefix: "content_gap:", site: "pranajiva", area: "Content", actor: "system:content-gaps" },
+}
+const FINDING_STATUSES: ReadinessStatus[] = ["pending", "deferred", "unknown"]
+const MAX_FINDINGS = 300
+
+export interface FindingInput {
+  key: string
+  title: string
+  status: ReadinessStatus
+  priority: 0 | 1 | 2
+  detail: string
+  nextAction: string
+  link: string | null
+}
+
+function checkFindings(prefix: string, raw: unknown): FindingInput[] {
+  if (!Array.isArray(raw)) throw new GeoError("Findings must be a list.")
+  if (raw.length > MAX_FINDINGS) throw new GeoError(`At most ${MAX_FINDINGS} findings at once.`)
+  const seen = new Set<string>()
+  return raw.map((f: any) => {
+    const key = text(f?.key, 64)
+    if (!key.startsWith(prefix) || !/^[a-z0-9_:-]+$/.test(key)) throw new GeoError(`Finding keys start with ${prefix} and use a-z, 0-9, _, : and - only.`)
+    if (seen.has(key)) throw new GeoError(`The finding ${key} is listed twice.`)
+    seen.add(key)
+    const title = text(f.title, 200)
+    if (!title) throw new GeoError("Every finding needs a title.")
+    if (!FINDING_STATUSES.includes(f.status)) throw new GeoError("A finding is pending, deferred or unknown.")
+    return {
+      key,
+      title,
+      status: f.status as ReadinessStatus,
+      priority: checkPriority(f.priority ?? 1),
+      detail: text(f.detail, 2000),
+      nextAction: text(f.nextAction, 1000),
+      link: checkLink(f.link),
+    }
+  })
+}
+
+/**
+ * Record the complete current set of findings in one family. New findings become items; a changed
+ * status is recorded as a status change; wording or counts that move are kept current quietly; a
+ * finding no longer reported is marked completed ("No longer found"). People's details (owner, due
+ * date, next action, note, Board task, link, priority) are never overwritten. Nothing is sent.
+ */
+export async function recordFindings(siteId: string, family: unknown, findings: unknown, by: string) {
+  const fam = typeof family === "string" ? FAMILIES[family] : undefined
+  if (!fam) throw new GeoError("Unknown kind of finding.")
+  if ((await siteOf(siteId)) !== fam.site) throw new GeoError(`These findings belong to the ${fam.site} site.`)
+  const list = checkFindings(fam.prefix, findings)
+  const now = new Date()
+  const note = `Reported by OPS (opened by ${by})`
+  const out = { created: 0, changed: 0, resolved: 0, unchanged: 0 }
+
+  const client = await seoDb().connect()
+  try {
+    await client.query("BEGIN")
+    /* One recorder at a time per site and family: two open pages must not both create the same item. */
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`geo.readiness:${siteId}:${fam.prefix}`])
+    const { rows: cur } = await client.query(
+      `SELECT id, key, status, status_detail, title, default_next_action FROM geo.readiness_items
+        WHERE site_id = $1 AND left(key, length($2)) = $2 AND retired_at IS NULL`,
+      [siteId, fam.prefix]
+    )
+    const byKey = new Map<string, any>(cur.map((r) => [r.key as string, r]))
+    const ev = (itemId: string, kind: string, before: unknown, after: unknown, why: string) =>
+      client.query(`INSERT INTO geo.readiness_events (site_id, item_id, kind, before, after, note, actor) VALUES ($1, $2, $3, $4, $5, $6, $7)`, [
+        siteId,
+        itemId,
+        kind,
+        before === null ? null : JSON.stringify(before),
+        after === null ? null : JSON.stringify(after),
+        why,
+        fam.actor,
+      ])
+
+    for (const f of list) {
+      const r = byKey.get(f.key)
+      if (!r) {
+        const { rows } = await client.query(
+          `INSERT INTO geo.readiness_items (site_id, key, source, area, title, priority, status, status_detail, status_since, link_path, default_next_action, created_by)
+           VALUES ($1, $2, 'derived', $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
+          [siteId, f.key, fam.area, f.title, f.priority, f.status, f.detail || null, now, f.link, f.nextAction || null, fam.actor]
+        )
+        await ev(rows[0].id, "created", null, { status: f.status, detail: f.detail }, note)
+        out.created++
+      } else if (r.status !== f.status) {
+        await client.query(
+          `UPDATE geo.readiness_items SET status = $2, status_detail = $3, status_since = $4, title = $5, default_next_action = $6 WHERE id = $1`,
+          [r.id, f.status, f.detail || null, now, f.title, f.nextAction || null]
+        )
+        await ev(r.id, "status", { status: r.status, detail: r.status_detail }, { status: f.status, detail: f.detail }, note)
+        out.changed++
+      } else if ((r.status_detail ?? "") !== f.detail || r.title !== f.title || (r.default_next_action ?? "") !== f.nextAction) {
+        /* Only the wording or a count moved: kept current, not a status change. */
+        await client.query(`UPDATE geo.readiness_items SET status_detail = $2, title = $3, default_next_action = $4 WHERE id = $1`, [r.id, f.detail || null, f.title, f.nextAction || null])
+        out.unchanged++
+      } else out.unchanged++
+    }
+
+    const reported = new Set(list.map((f) => f.key))
+    for (const r of cur) {
+      if (reported.has(r.key) || r.status === "completed") continue
+      const detail = "No longer found"
+      await client.query(`UPDATE geo.readiness_items SET status = 'completed', status_detail = $2, status_since = $3 WHERE id = $1`, [r.id, detail, now])
+      await ev(r.id, "status", { status: r.status, detail: r.status_detail }, { status: "completed", detail }, note)
+      out.resolved++
+    }
+    await client.query("COMMIT")
+  } catch (e) {
+    await client.query("ROLLBACK").catch(() => {})
+    throw e
+  } finally {
+    client.release()
+  }
+  return out
 }

@@ -56,3 +56,18 @@ CREATE INDEX IF NOT EXISTS geo_readiness_events_item_ix ON geo.readiness_events 
 DROP TRIGGER IF EXISTS geo_readiness_events_kept ON geo.readiness_events;
 CREATE TRIGGER geo_readiness_events_kept BEFORE UPDATE OR DELETE ON geo.readiness_events FOR EACH ROW EXECUTE FUNCTION geo.forbid_change();
 `
+
+/**
+ * Sprint 8 Phase C (12 Dec 2026): findings worked out elsewhere and recorded here — first, PranaJiva
+ * content gaps (OPS compares the approved ingredient links with what the daily crawl saw).
+ *   - status 'unknown': the evidence needed to decide is unavailable (for example, a page the last
+ *     crawl did not see). Never set by hand.
+ *   - default_next_action: the suggested next step a finding carries; a person's next_action wins.
+ * Idempotent.
+ */
+export const READINESS_FINDINGS_SQL = `
+ALTER TABLE geo.readiness_items DROP CONSTRAINT IF EXISTS geo_readiness_status_ck;
+ALTER TABLE geo.readiness_items ADD CONSTRAINT geo_readiness_status_ck
+  CHECK (status IN ('completed', 'in_progress', 'pending', 'blocked', 'scheduled', 'deferred', 'unknown'));
+ALTER TABLE geo.readiness_items ADD COLUMN IF NOT EXISTS default_next_action TEXT;
+`

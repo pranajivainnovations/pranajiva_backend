@@ -36,7 +36,7 @@ import { GEO_INTERVENTIONS_SQL } from "./interventions-sql"
 import { GEO_IMPROVEMENTS_SQL } from "./improvements-sql"
 import { GEO_PRESENCE_SQL } from "./presence-sql"
 import { GEO_AUTHORITY_SQL } from "./authority-sql"
-import { GEO_READINESS_SQL } from "./readiness-sql"
+import { GEO_READINESS_SQL, READINESS_FINDINGS_SQL } from "./readiness-sql"
 import { SEO_MONITOR_SQL } from "../../migrations/1729700000000-SeoMonitor"
 import { INDEXNOW_SQL } from "../../migrations/1729900000000-IndexNow"
 import { seoDb } from "../seo/db"
@@ -83,6 +83,7 @@ export async function rebuild(): Promise<void> {
   await db().query(GEO_PRESENCE_SQL)
   await db().query(GEO_AUTHORITY_SQL)
   await db().query(GEO_READINESS_SQL)
+  await db().query(READINESS_FINDINGS_SQL)
   await db().query(SEO_GA4_SQL)
   await db().query(KEYWORDS_SQL)
 }

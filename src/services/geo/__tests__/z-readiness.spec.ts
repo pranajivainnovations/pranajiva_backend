@@ -1,7 +1,7 @@
 import { close, db, rebuild, reset, siteId } from "../__testkit__"
 import { addReconciliation } from "../admin"
 import { createPresence } from "../presence"
-import { addReadinessItem, CHECKLIST, readinessDigest, readinessHistory, readinessView, retireReadinessItem, updateReadinessItem } from "../readiness"
+import { addReadinessItem, CHECKLIST, readinessDigest, readinessHistory, readinessView, recordFindings, retireReadinessItem, updateReadinessItem } from "../readiness"
 import { weeklyReport, WEEKLY_VERSION } from "../weekly"
 
 /**
@@ -147,5 +147,67 @@ describe("Readiness", () => {
     expect(w.readiness.total).toBe(CHECKLIST.length)
     expect(w.readiness.newUnresolved.length).toBe(w.readiness.summary.pending + w.readiness.summary.blocked)
     expect(w.readiness.newUnresolved.every((i) => i.status === "pending" || i.status === "blocked")).toBe(true)
+  })
+
+  it("findings from another screen (content gaps): created, re-reported, resolved and found again — advisory, history kept", async () => {
+    const turmeric = {
+      key: "content_gap:guide:turmeric",
+      title: "Missing guide: Turmeric",
+      status: "pending",
+      priority: 1,
+      detail: "2 products: A (“Turmeric Powder”), B (“Turmeric Powder”). Existing content: none found.",
+      nextAction: "Write — a Turmeric guide, then draft the links in OPS → Ingredient links.",
+      link: "/pranajiva/ingredient-links",
+    }
+    const held = { ...turmeric, key: "content_gap:pages:multani-mitti", title: "Live links: Multani Mitti guide", status: "deferred", detail: "Held until its review." }
+    const unknownCrawl = { ...turmeric, key: "content_gap:crawl", title: "Live links could not be checked", status: "unknown", detail: "No crawl evidence yet." }
+
+    /* Refused: the wrong site, an unknown family, a key outside the family, a status a finder may not report. */
+    await expect(recordFindings(cf, "content_gaps", [turmeric], BY)).rejects.toThrow(/pranajiva site/)
+    await expect(recordFindings(pj, "everything", [turmeric], BY)).rejects.toThrow(/Unknown kind/)
+    await expect(recordFindings(pj, "content_gaps", [{ ...turmeric, key: "gemini_billing" }], BY)).rejects.toThrow(/start with content_gap:/)
+    await expect(recordFindings(pj, "content_gaps", [{ ...turmeric, status: "completed" }], BY)).rejects.toThrow(/pending, deferred or unknown/)
+    await expect(recordFindings(pj, "content_gaps", [turmeric, turmeric], BY)).rejects.toThrow(/twice/)
+    await expect(recordFindings(pj, "content_gaps", [{ ...turmeric, link: "https://evil.example" }], BY)).rejects.toThrow(/OPS screen/)
+
+    expect(await recordFindings(pj, "content_gaps", [turmeric, held, unknownCrawl], BY)).toEqual({ created: 3, changed: 0, resolved: 0, unchanged: 0 })
+    let v = await readinessView(pj)
+    expect(v.total).toBe(CHECKLIST.length + 3)
+    expect(v.summary.unknown).toBe(1)
+    const t = v.items.find((i) => i.key === turmeric.key)!
+    expect(t).toMatchObject({ source: "derived", area: "Content", status: "pending", statusDetail: turmeric.detail, nextAction: turmeric.nextAction, nextActionIsDefault: true, link: "/pranajiva/ingredient-links" })
+    expect(v.items.find((i) => i.key === held.key)).toMatchObject({ status: "deferred" })
+    expect(v.items.find((i) => i.key === unknownCrawl.key)).toMatchObject({ status: "unknown" })
+
+    /* Advisory: people cannot set the status, but their details stay and win over the suggestion. */
+    await expect(updateReadinessItem(pj, t.id, { status: "completed" }, BY)).rejects.toThrow(/worked out from its source/)
+    await updateReadinessItem(pj, t.id, { ownerId: OWNER, nextAction: "Ask the writer for a draft by Friday", priority: 0 }, BY)
+    /* A person can never record 'unknown' by hand either. */
+    await expect(addReadinessItem(pj, { area: "Content", title: "x", status: "unknown" }, BY)).rejects.toThrow(/Choose a status/)
+
+    /* Same set again: nothing recorded. Counts move: kept current quietly. */
+    expect(await recordFindings(pj, "content_gaps", [turmeric, held, unknownCrawl], BY)).toMatchObject({ created: 0, changed: 0, resolved: 0 })
+    const moved = { ...turmeric, detail: "3 products: A, B, C. Existing content: none found." }
+    await recordFindings(pj, "content_gaps", [moved, held, unknownCrawl], BY)
+    v = await readinessView(pj)
+    expect(v.items.find((i) => i.key === turmeric.key)).toMatchObject({ statusDetail: moved.detail, nextAction: "Ask the writer for a draft by Friday", nextActionIsDefault: false, owner: { name: "Nikhil" }, priority: 0 })
+    expect((await readinessHistory(pj, t.id)).filter((e) => e.kind === "status")).toHaveLength(0)
+
+    /* The crawl arrives: the unknown one is no longer reported → completed. Turmeric resolved, then found again. */
+    expect(await recordFindings(pj, "content_gaps", [moved, held], BY)).toMatchObject({ resolved: 1 })
+    expect(await recordFindings(pj, "content_gaps", [held], BY)).toMatchObject({ resolved: 1 })
+    expect((await item(turmeric.key)).status).toBe("completed")
+    expect((await item(turmeric.key)).statusDetail).toBe("No longer found")
+    expect(await recordFindings(pj, "content_gaps", [moved, held], BY)).toMatchObject({ changed: 1 })
+    expect((await item(turmeric.key)).status).toBe("pending")
+    const hist = await readinessHistory(pj, t.id)
+    expect(hist.filter((e) => e.kind === "status").map((e) => [e.before?.status, e.after?.status])).toEqual([
+      ["completed", "pending"],
+      ["pending", "completed"],
+    ])
+    expect(hist.every((e) => e.kind !== "status" || e.actor === "system:content-gaps")).toBe(true)
+
+    /* The checklist items are never touched by a finder. */
+    expect((await readinessView(pj)).items.filter((i) => !i.key.startsWith("content_gap:")).length).toBe(CHECKLIST.length)
   })
 })
