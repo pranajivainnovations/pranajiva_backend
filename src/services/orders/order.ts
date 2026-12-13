@@ -5,6 +5,8 @@ import { releaseCartCredit } from "../wallet/cart-credit"
 import { getEffectiveConfig } from "../wallet/reward-config"
 import { notifyOrderStatusDetached } from "./notify"
 import { onOrderCancelledDetached, onOrderPaidDetached } from "./growth"
+import { recordOrderAttribution } from "./attribution"
+import { recordRazorpayCollection } from "./payments"
 
 /**
  * Orders.
@@ -68,6 +70,8 @@ export async function placeOrder(input: {
   address: Record<string, unknown>
   /** Defaults to prepaid. "cod" is refused unless the brand's fulfilment config allows it. */
   paymentMethod?: PaymentMethod
+  /** Optional, untrusted: where the visit came from (Sprint 8 Phase E). Never blocks the order. */
+  attribution?: unknown
 }): Promise<{ order: PlacedOrder; cart: Cart }> {
   const paymentMethod: PaymentMethod = input.paymentMethod === "cod" ? "cod" : "razorpay"
   const cart = await getCart(input.cartId)
@@ -165,6 +169,8 @@ export async function placeOrder(input: {
       `UPDATE orders.carts SET status = 'ordered', updated_at = now() WHERE id = $1`,
       [input.cartId]
     )
+    /* Behind its own savepoint: a bad or failed attribution write never stops the order. */
+    await recordOrderAttribution(client, order.id, cart.brand, new Date(), input.attribution)
     await recordEvent(
       client,
       order.id,
@@ -185,7 +191,7 @@ export async function placeOrder(input: {
    * A cash order is finished here.
    *
    * No gateway, no payment to wait on, and the database refuses a razorpay_order_id on it. The money
-   * arrives at the door, which is why OPS marking it delivered is what moves it to paid.
+   * arrives at the door; an operator records what was collected, and when, in OPS (payments.ts).
    */
   if (paymentMethod === "cod") {
     /**
@@ -308,6 +314,15 @@ export async function markOrderPaid(input: {
       await client.query("ROLLBACK")
       return { changed: false, orderId: order.id, reason: "already_paid" }
     }
+
+    /* The money itself, once per Razorpay order: a repeated notification cannot add a second collection. */
+    await recordRazorpayCollection(client, {
+      orderId: order.id,
+      razorpayOrderId: input.razorpayOrderId,
+      razorpayPaymentId: input.razorpayPaymentId ?? null,
+      amountPaise: Number(order.payable_paise),
+      actor: input.actor ?? "system",
+    })
 
     await recordEvent(
       client as unknown as Client,

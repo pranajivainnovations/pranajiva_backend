@@ -36,6 +36,8 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
     cart_id?: string
     address?: Record<string, unknown>
     payment_method?: string
+    /** Optional (Sprint 8 Phase E): where the visit came from; sent only with analytics consent. */
+    attribution?: unknown
   }
 
   /* Anything but an explicit "cod" is prepaid. The brand's own config decides whether cod is
@@ -77,7 +79,7 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
        cart, whose id may differ from the one the browser sent. */
     const cart = await claimCart({ cartId: body.cart_id, customerId })
 
-    const { order } = await placeOrder({ cartId: cart.id, customerId, address, paymentMethod })
+    const { order } = await placeOrder({ cartId: cart.id, customerId, address, paymentMethod, attribution: body.attribution })
 
     res.status(200).json({
       order: {

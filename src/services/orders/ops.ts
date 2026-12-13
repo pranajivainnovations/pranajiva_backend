@@ -1,7 +1,7 @@
 import { getOrdersDbPool } from "./db"
 import { recordEvent } from "./order"
 import { notifyOrderStatusDetached } from "./notify"
-import { onOrderCancelledDetached, onOrderPaidDetached } from "./growth"
+import { onOrderCancelledDetached } from "./growth"
 import { addAttentionNote, checkOrderPayment } from "./attention"
 import { releaseCartCredit } from "../wallet/cart-credit"
 
@@ -268,29 +268,14 @@ export async function moveOrderStatus(input: {
   }
 
   /**
-   * Delivering a cash order is also collecting the money.
-   *
-   * For COD there is no gateway and no webhook — the payment happens at the door, and the only
-   * moment anybody learns it happened is when the order is marked delivered. Doing it in the same
-   * UPDATE rather than a second statement means an order cannot end up delivered but unpaid because
-   * the process died between the two.
-   *
-   * Only from `awaiting`: a cash order somebody already reconciled by hand must not be re-marked,
-   * and a prepaid order's payment is Razorpay's to confirm, never this screen's.
+   * Delivery and payment are tracked apart (Sprint 8 Phase E). Delivering a cash order no longer marks
+   * it paid: the operator records what was actually collected, and on which date, in OPS
+   * (payments.ts recordCollection), which is also what fires the "paid" rule and what the order earns.
    */
-  const collectsCash =
-    input.next === "delivered" &&
-    rows[0].payment_method === "cod" &&
-    rows[0].payment_status === "awaiting"
-
   /* The condition travels with the UPDATE so two ops users pressing at once cannot both win. */
   const { rowCount } = await db.query(
-    collectsCash
-      ? `UPDATE orders.orders
-            SET status = $1, payment_status = 'paid', updated_at = NOW()
-          WHERE id = $2::uuid AND status = $3 AND payment_status = 'awaiting'`
-      : `UPDATE orders.orders SET status = $1, updated_at = NOW()
-          WHERE id = $2::uuid AND status = $3`,
+    `UPDATE orders.orders SET status = $1, updated_at = NOW()
+      WHERE id = $2::uuid AND status = $3`,
     [input.next, input.orderId, from]
   )
   if (!rowCount) {
@@ -326,15 +311,6 @@ export async function moveOrderStatus(input: {
    * seconds. A courtesy must not be able to make the screen feel broken, and the move has already
    * happened by the time this runs — the order is the fact, the text is the kindness.
    */
-  if (collectsCash) {
-    await recordEvent(db, input.orderId, input.next, input.opsUserId, "Cash collected on delivery")
-    notifyOrderStatusDetached({ orderId: input.orderId, status: "paid" })
-    /* A cash order earns joining cash at the door, which is the moment it becomes paid. Whether it
-       QUALIFIES is a separate question the mechanic answers — prepaid_only exists precisely to say
-       cash does not count, and that decision belongs there rather than in a condition here. */
-    onOrderPaidDetached(input.orderId)
-  }
-
   /* A cancelled order takes back what it earned — the wallet decides reclaim or write-off. */
   if (input.next === "cancelled") onOrderCancelledDetached(input.orderId)
 

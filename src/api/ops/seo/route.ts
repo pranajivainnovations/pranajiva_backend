@@ -8,6 +8,7 @@ import { freshnessView } from "../../../services/seo/freshness"
 import { setSearchSource, syncSource } from "../../../services/seo/search-data"
 import { auditGa4, ga4Settings, ga4Status, importGa4Csv, latestAudit, REPORTS as GA4_REPORTS, saveGa4Settings, setGa4Enabled, syncGa4 } from "../../../services/seo/ga4"
 import { acquisitionView, conversionsView, excludeOrder, exclusionsView, reconciliationView, restoreOrder } from "../../../services/seo/business"
+import { AttributionError, attributionView, recordManualAttribution } from "../../../services/orders/attribution"
 import { addAlias, addWatch, archiveWatch, clustersView, competitorGaps, contentMap, decayView, discover, importDemand, internalLinks, keywordHistory, overlapView, performanceView, removeAlias, retireCluster, reviewCandidate, saveCluster, updateWatch, watchlistView } from "../../../services/seo/keywords"
 import { queueContentChange, queueLinkChange, retryNow, scanNow, submitNow } from "../../../services/seo/indexnow"
 import { muteFinding, saveSite, setSiteEnabled, startRun, unmuteFinding } from "../../../services/seo/monitor"
@@ -157,6 +158,23 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
         return
       case "reconciliation":
         res.json(await reconciliationView(siteId(), Number(body.days ?? 28)))
+        return
+      case "attribution": {
+        /* Orders by source (Sprint 8 Phase E): complete IST days ending yesterday. */
+        const days = [7, 28, 90].includes(Number(body.days)) ? Number(body.days) : 28
+        const today = new Date(Date.now() + 5.5 * 36e5)
+        const to = new Date(today.getTime() - 864e5).toISOString().slice(0, 10)
+        const from = new Date(today.getTime() - days * 864e5).toISOString().slice(0, 10)
+        res.json(await attributionView((await ga4Settings(siteId())).slug, from, to))
+        return
+      }
+      case "order_attribution_record":
+        try {
+          res.json(await recordManualAttribution({ brand: (await ga4Settings(siteId())).slug, displayId: Number(body.displayId), evidence: body.evidence, note: body.note, touch: body.touch }, opsUserId))
+        } catch (e) {
+          if (e instanceof AttributionError) throw new SeoError(e.message)
+          throw e
+        }
         return
       case "order_exclusions":
         res.json(await exclusionsView(siteId()))
