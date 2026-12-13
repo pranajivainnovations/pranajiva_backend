@@ -283,8 +283,12 @@ const zero = (): Money => ({ orders: 0, placedPaise: 0, collectedPaise: 0, refun
  * primary source. Placed value leaves cancelled orders out; money columns are the actual entries for
  * those orders, whenever the money moved. A paid order with no entry (from before entries existed)
  * counts in `unknownCollection`, never as collected.
+ *
+ * `variantIds` (Sprint 8 Phase F, Product Growth) narrows the view to orders that included any of
+ * those sizes. The money columns stay whole-order: an order is not split between its products, so
+ * the same order can appear under two products and product views must never be added together.
  */
-export async function attributionView(brand: string, from: string, to: string) {
+export async function attributionView(brand: string, from: string, to: string, variantIds: string[] | null = null) {
   const { rows } = await getOrdersDbPool().query(
     `SELECT o.id, o.status, o.payment_status, o.payable_paise::bigint AS payable,
             EXISTS (SELECT 1 FROM seo.order_exclusions e WHERE e.order_id = o.id AND e.restored_at IS NULL) AS excluded,
@@ -294,8 +298,9 @@ export async function attributionView(brand: string, from: string, to: string) {
             EXISTS (SELECT 1 FROM orders.payment_entries p WHERE p.order_id = o.id) AS has_entries
        FROM orders.orders o
        LEFT JOIN orders.order_attribution a ON a.order_id = o.id
-      WHERE o.brand = $1 AND (o.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN $2::date AND $3::date`,
-    [brand, from, to]
+      WHERE o.brand = $1 AND (o.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN $2::date AND $3::date
+        AND ($4::text[] IS NULL OR EXISTS (SELECT 1 FROM orders.order_items i WHERE i.order_id = o.id AND i.kind = 'catalogue' AND i.ref_id = ANY($4::text[])))`,
+    [brand, from, to, variantIds]
   )
   const genuine = rows.filter((r) => !r.excluded)
   const bySource = new Map<string, { cls: string; label: string; provider: string | null } & Money>()
@@ -345,6 +350,7 @@ export async function attributionView(brand: string, from: string, to: string) {
   return {
     rulesVersion: ATTRIBUTION_RULES_VERSION,
     window: { from, to, timeZone: "Asia/Kolkata" },
+    scope: variantIds ? { variantIds, note: "Whole-order totals for orders containing this product. An order with several products appears on each of their pages, so these totals overlap and must not be added together." } : null,
     total,
     cancelledOrders: cancelled,
     excludedTests: rows.length - genuine.length,

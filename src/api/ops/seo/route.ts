@@ -165,7 +165,11 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
         const today = new Date(Date.now() + 5.5 * 36e5)
         const to = new Date(today.getTime() - 864e5).toISOString().slice(0, 10)
         const from = new Date(today.getTime() - days * 864e5).toISOString().slice(0, 10)
-        res.json(await attributionView((await ga4Settings(siteId())).slug, from, to))
+        /* Optional product scope (Phase F): that product's variant ids, as OPS lists them. */
+        const raw = body.variantIds
+        if (raw !== undefined && (!Array.isArray(raw) || raw.length === 0 || raw.length > 50 || !raw.every((v) => typeof v === "string" && /^variant_[A-Za-z0-9]{6,40}$/.test(v))))
+          throw new SeoError("variantIds must be 1–50 variant ids")
+        res.json(await attributionView((await ga4Settings(siteId())).slug, from, to, raw === undefined ? null : (raw as string[])))
         return
       }
       case "order_attribution_record":
