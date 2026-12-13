@@ -30,9 +30,9 @@ import { afterProductChange, carryForwardRenames } from "../../../../services/pr
  * not be able to rename a cake.
  */
 
-type Action = "create" | "update" | "archive" | "restore" | "setImages" | "setPrice" | "addVariant" | "setWeight"
+type Action = "create" | "update" | "archive" | "restore" | "setImages" | "setPrice" | "addVariant" | "setWeight" | "setStock"
 
-const ACTIONS: Action[] = ["create", "update", "archive", "restore", "setImages", "setPrice", "addVariant", "setWeight"]
+const ACTIONS: Action[] = ["create", "update", "archive", "restore", "setImages", "setPrice", "addVariant", "setWeight", "setStock"]
 
 /** Medusa's own statuses. `published` is the only one the storefront shows. */
 const STATUSES = ["draft", "proposed", "published", "rejected"]
@@ -99,6 +99,9 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
       case "setWeight":
         result = await setWeight(req, body, manager)
         break
+      case "setStock":
+        result = await setStock(req, body, manager)
+        break
     }
     res.status(200).json(result)
     void notifySearch(manager, productId ?? result.id ?? null, before)
@@ -121,7 +124,7 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
  */
 async function productIdOf(action: Action, body: Record<string, any>, manager: EntityManager): Promise<string | null> {
   if (action === "create") return null
-  if (action === "setPrice" || action === "setWeight") {
+  if (action === "setPrice" || action === "setWeight" || action === "setStock") {
     const r = await manager
       .query(`SELECT product_id FROM product_variant WHERE id = $1 AND deleted_at IS NULL`, [String(body.variantId ?? "")])
       .catch(() => [])
@@ -593,6 +596,39 @@ async function setWeight(
   const productVariantService: any = req.scope.resolve("productVariantService")
   await manager.transaction(async (tm) => productVariantService.withTransaction(tm).update(variantId, { weight }))
   return { variantId, weight }
+}
+
+/**
+ * Stock for one size (added 14 Dec 2026). Until then OPS could set stock only when adding a new
+ * size, and only on a product that already tracked it, so a size created in OPS sat at 0 with
+ * tracking off and the product page showed "Out of Stock". Setting a number turns tracking on, so
+ * the number is what the site shows; the checkout does not reduce it (own ordering pipeline).
+ */
+async function setStock(
+  req: MedusaRequest,
+  body: Record<string, any>,
+  manager: EntityManager
+): Promise<{ variantId: string; stock: number }> {
+  const variantId = String(body.variantId ?? "")
+  if (!variantId) throw new Error("variantId is required.")
+  const raw = String(body.stock ?? "").trim()
+  const stock = Number(raw)
+  if (!raw || !Number.isInteger(stock) || stock < 0 || stock > 1_000_000) {
+    throw new Error("Stock must be a whole number from 0 to 1,000,000.")
+  }
+
+  const owner = await manager.query(
+    `SELECT product_id FROM product_variant WHERE id = $1 AND deleted_at IS NULL`,
+    [variantId]
+  )
+  if (!owner.length) throw new Error("That variant does not exist.")
+  await assertOurs(manager, owner[0].product_id)
+
+  const productVariantService: any = req.scope.resolve("productVariantService")
+  await manager.transaction(async (tm) =>
+    productVariantService.withTransaction(tm).update(variantId, { inventory_quantity: stock, manage_inventory: true })
+  )
+  return { variantId, stock }
 }
 
 /** Medusa ids are prefixed ULID-ish strings; this only has to be unique and collision-safe. */
