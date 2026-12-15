@@ -52,7 +52,7 @@ const show = (rows) =>
     if (APPLY && changed.length) {
       await c.query(
         `INSERT INTO pranajiva.taxonomy_changes (entity, entity_key, action, summary, actor_email)
-         VALUES ('product', 'wellness_category', 'update', $1, 'release-step')`,
+         VALUES ('placement', 'wellness_category', 'update', $1, 'release-step')`,
         [`Product label set to the home pillar for ${changed.length} product(s) (taxonomy switch-over, 14 Dec 2026): ${changed.join(", ")}.`]
       )
     }
