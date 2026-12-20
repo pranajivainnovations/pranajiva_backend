@@ -86,6 +86,26 @@ export async function listOpenCampaigns(now = new Date()): Promise<OpenCampaign[
     .filter((c) => c.products.length > 0)
 }
 
+/** True when an offer is running and has samples left, but today's are gone: "come back tomorrow", not "ended". */
+export async function samplesBackTomorrow(now = new Date()): Promise<boolean> {
+  if (!(await sampleCampaignsReady())) return false
+  const { rows } = await getPool().query(
+    `SELECT EXISTS (
+       SELECT 1 FROM support.sample_campaigns c
+         CROSS JOIN LATERAL (
+           SELECT count(*) AS total,
+                  count(*) FILTER (WHERE (r.created_at AT TIME ZONE 'Asia/Kolkata')::date = $1::date) AS today
+             FROM support.sample_requests r WHERE r.campaign_id = c.id AND r.released_at IS NULL) u
+        WHERE c.brand = 'pranajiva' AND c.state = 'active'
+          AND (c.starts_on IS NULL OR c.starts_on <= $1::date)
+          AND (c.ends_on IS NULL OR c.ends_on > $1::date)
+          AND u.total < c.total_cap AND u.today >= c.daily_cap
+          AND EXISTS (SELECT 1 FROM support.sample_campaign_products p WHERE p.campaign_id = c.id)) AS yes`,
+    [istToday(now)]
+  )
+  return rows[0].yes === true
+}
+
 /** The ten-digit verified mobile of a signed-in customer, or null. */
 async function verifiedMobile(db: Pool | PoolClient, customerId: string): Promise<string | null> {
   const { rows } = await db.query(`SELECT phone FROM customer WHERE id = $1 AND deleted_at IS NULL`, [customerId])

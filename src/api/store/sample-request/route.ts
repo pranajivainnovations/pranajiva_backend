@@ -10,6 +10,7 @@ import {
   listOpenCampaigns,
   myCampaignRequests,
   requestCampaignSample,
+  samplesBackTomorrow,
 } from "../../../services/support/sample-campaigns"
 
 /**
@@ -22,7 +23,7 @@ export async function GET(req: MedusaRequest, res: MedusaResponse): Promise<void
     const campaigns = await listOpenCampaigns()
     const customerId = req.user?.customer_id
     const mine = customerId ? await myCampaignRequests(customerId) : []
-    res.json({ campaigns, mine })
+    res.json({ campaigns, mine, backTomorrow: !campaigns.length && (await samplesBackTomorrow()) })
   } catch (error) {
     console.error("[store/sample-request GET]", error)
     /* Fail closed and quiet: the page shows its product guidance, which is the right fallback. */

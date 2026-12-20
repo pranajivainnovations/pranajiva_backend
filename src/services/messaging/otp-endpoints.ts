@@ -5,6 +5,7 @@ import { flowBlockedReason, getFlowConfig, resolveLoginFlow } from "./config"
 import { issueSignupBonus } from "../wallet/signup-bonus"
 import { LEGACY_MODE, legacySend, legacyVerify } from "./legacy-flow"
 import { isProviderConfigured, sendOtp, verifyOtp, type OtpFailureKind } from "./msg91-otp"
+import { otpPurpose, sampleCodeAllowed, watchSend, watchVerified } from "./otp-guard"
 import { recordSend, recordVerify } from "./otp-log"
 import { maybePurgeAttemptLog } from "./purge-throttle"
 import {
@@ -44,8 +45,9 @@ import {
  * internal reason a flow is unavailable — that describes our configuration to anyone who probes.
  */
 export async function handleOtpSend(req: MedusaRequest, res: MedusaResponse): Promise<void> {
-  const body = (req.body ?? {}) as { mobile?: string; flow?: string; brand?: string }
+  const body = (req.body ?? {}) as { mobile?: string; flow?: string; brand?: string; purpose?: string }
   const mobile = String(body.mobile ?? "").trim()
+  const purpose = otpPurpose(body.purpose)
 
   /**
    * Resolved against a closed set, so a caller can never name an arbitrary flow and drive an
@@ -82,6 +84,16 @@ export async function handleOtpSend(req: MedusaRequest, res: MedusaResponse): Pr
         .status(503)
         .json({ error: "Sign-in by SMS is temporarily unavailable. Please try again later." })
       return
+    }
+
+    /* The free-sample page only: no text when there is no sample to claim. Sign-in and checkout never
+       reach this check, so a sample rush cannot close them. */
+    if (purpose === "sample") {
+      const gate = await sampleCodeAllowed()
+      if (!gate.ok) {
+        res.status(409).json({ error: gate.error, samplesUnavailable: true })
+        return
+      }
     }
 
     /**
@@ -137,7 +149,11 @@ export async function handleOtpSend(req: MedusaRequest, res: MedusaResponse): Pr
       providerTemplateId: config.template.providerTemplateId,
       providerRequestId: sent.requestId ?? null,
       providerError: sent.error ?? null,
+      purpose,
     })
+
+    /* Not waited for: a customer should not wait on our own alerts. */
+    void watchSend(sent)
 
     // Retention sweep, throttled to roughly once a day and deliberately not awaited — a customer
     // waiting on an OTP should not also wait on a DELETE.
@@ -294,6 +310,7 @@ export async function handleOtpVerify(req: MedusaRequest, res: MedusaResponse): 
 
     // Reached only on an explicit MSG91 success.
     await recordVerify({ mobile, flowKey, ok: true })
+    void watchVerified(mobile, flowKey)
     await clearAttempts(flowKey, mobile)
 
     /**

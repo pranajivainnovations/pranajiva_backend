@@ -41,6 +41,8 @@ export interface RecordSendParams {
   providerTemplateId?: string
   providerRequestId?: string | null
   providerError?: string | null
+  /** Which page asked: "sample" for the free-sample page, "login" for everything else. */
+  purpose?: "login" | "sample"
 }
 
 /**
@@ -56,8 +58,8 @@ export async function recordSend(params: RecordSendParams): Promise<void> {
     await pool.query(
       `INSERT INTO crossfriend.otp_attempts
          (mobile, flow_key, status, provider_error, provider_request_id,
-          sender_header, provider_template_id, sent_at, expires_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW() + ($9 || ' days')::interval)`,
+          sender_header, provider_template_id, sent_at, expires_at, purpose)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW() + ($9 || ' days')::interval, $10)`,
       [
         params.mobile,
         params.flowKey,
@@ -70,6 +72,7 @@ export async function recordSend(params: RecordSendParams): Promise<void> {
         params.providerTemplateId ?? null,
         params.ok ? new Date() : null,
         String(RETENTION_DAYS),
+        params.purpose ?? "login",
       ]
     )
   })
