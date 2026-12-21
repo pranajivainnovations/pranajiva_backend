@@ -14,6 +14,7 @@
  */
 
 import { getBakerNetworkDbPool } from "../baker-network/db"
+import { captureJoining } from "../customers/joining"
 
 /**
  * How long an attempt row is kept.
@@ -127,12 +128,24 @@ export async function recordVerify(params: RecordVerifyParams): Promise<void> {
  */
 export async function purgeExpiredAttempts(): Promise<void> {
   await safely("purgeExpiredAttempts", async () => {
-    const pool = getBakerNetworkDbPool()
-    const result = await pool.query(
-      `DELETE FROM crossfriend.otp_attempts WHERE expires_at < NOW()`
-    )
-    if (result.rowCount) {
-      console.log(`[otp-log] purged ${result.rowCount} expired attempt rows`)
+    const client = await getBakerNetworkDbPool().connect()
+    try {
+      // How each customer joined is copied out first, in the same transaction: if that copy fails,
+      // nothing is deleted and the next day's sweep tries again.
+      await client.query("BEGIN")
+      await captureJoining(client, "before_log_purge")
+      const result = await client.query(
+        `DELETE FROM crossfriend.otp_attempts WHERE expires_at < NOW()`
+      )
+      await client.query("COMMIT")
+      if (result.rowCount) {
+        console.log(`[otp-log] purged ${result.rowCount} expired attempt rows`)
+      }
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined)
+      throw error
+    } finally {
+      client.release()
     }
   })
 }
