@@ -160,6 +160,16 @@ SELECT p.customer_id, 'crossfriend', 'push', 'brand', 'withdrawn', 'push_revoked
 ON CONFLICT DO NOTHING;
 `
 
+/** CrossFriend's sister-brand box. Describes PranaJiva by all four pillars (owner, 22 Dec 2026). */
+export const CF_CROSS_EN = "Also tell me about relevant offers from PranaJiva, our sister brand for everyday Ayurveda and holistic wellness. Optional, and separate from the box above."
+export const CF_CROSS_HI = "मुझे हमारे सहयोगी ब्रांड PranaJiva (रोज़मर्रा का आयुर्वेद और समग्र स्वास्थ्य) के उपयोगी ऑफ़र के बारे में भी बताएँ। यह वैकल्पिक है और ऊपर वाले विकल्प से अलग है।"
+const CF_CROSS_OLD_EN = "Also tell me about relevant offers from PranaJiva, our sister brand for Ayurvedic personal care. Optional, and separate from the box above."
+const CF_CROSS_OLD_HI = "मुझे हमारे सहयोगी ब्रांड PranaJiva (आयुर्वेदिक पर्सनल केयर) के उपयोगी ऑफ़र के बारे में भी बताएँ। यह वैकल्पिक है और ऊपर वाले विकल्प से अलग है।"
+
+/** Rewords the unapproved draft in place: it was never shown or recorded against, so no new version is needed. */
+export const CF_CROSS_REWORD_SQL = `UPDATE crm.consent_wording SET text_en = '${CF_CROSS_EN}', text_hi = '${CF_CROSS_HI}' WHERE version = 'cf-cross-v1' AND status = 'draft'`
+export const CF_CROSS_REWORD_DOWN_SQL = `UPDATE crm.consent_wording SET text_en = '${CF_CROSS_OLD_EN}', text_hi = '${CF_CROSS_OLD_HI}' WHERE version = 'cf-cross-v1' AND status = 'draft'`
+
 /** Drafts for the owner to review: nothing can be recorded against them until approved in OPS. */
 export const CONSENT_WORDING_DRAFTS_SQL = `
 INSERT INTO crm.consent_wording (version, brand, scope, text_en, text_hi) VALUES
@@ -173,8 +183,8 @@ INSERT INTO crm.consent_wording (version, brand, scope, text_en, text_hi) VALUES
   'Yes, CrossFriend may send me offers, new designs and order reminders I ask for on the channels I tick. Optional. I can stop any time from My account.',
   'हाँ, CrossFriend मुझे मेरे चुने हुए माध्यमों पर ऑफ़र, नए डिज़ाइन और मेरे माँगे हुए रिमाइंडर भेज सकता है। यह वैकल्पिक है। मैं जब चाहूँ "मेरा खाता" से इसे बंद कर सकता/सकती हूँ।'),
  ('cf-cross-v1', 'crossfriend', 'cross_brand',
-  'Also tell me about relevant offers from PranaJiva, our sister brand for Ayurvedic personal care. Optional, and separate from the box above.',
-  'मुझे हमारे सहयोगी ब्रांड PranaJiva (आयुर्वेदिक पर्सनल केयर) के उपयोगी ऑफ़र के बारे में भी बताएँ। यह वैकल्पिक है और ऊपर वाले विकल्प से अलग है।')
+  '${CF_CROSS_EN}',
+  '${CF_CROSS_HI}')
 ON CONFLICT (version) DO NOTHING;
 `
 

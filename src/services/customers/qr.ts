@@ -66,8 +66,6 @@ export async function scan(p: { token: string; handle: string; link: string; ip:
         isAutomated(p.ua, p.method),
       ])
       .catch((error) => console.error(`[qr] scan not recorded: ${error instanceof Error ? error.message : error}`))
-    /* Retention without a scheduled job: each scan clears visitor keys older than 35 days (index-free, tiny table). */
-    await db.query(CLEAR_SCAN_KEYS_SQL).catch(() => {})
     return destination(kind, link, handle, token, campaign)
   } catch (error) {
     console.error(`[qr] lookup failed: ${error instanceof Error ? error.message : error}`)
@@ -75,5 +73,5 @@ export async function scan(p: { token: string; handle: string; link: string; ip:
   }
 }
 
-/** Retention: the per-day visitor key is not needed once the day's estimate is made; cleared after 35 days, on the next scan. */
+/** Retention: the per-day visitor key is not needed once the day's estimate is made; cleared after 35 days by the hourly customer-joining job. */
 export const CLEAR_SCAN_KEYS_SQL = `UPDATE crm.qr_scans SET visitor_day_hash = NULL WHERE visitor_day_hash IS NOT NULL AND scanned_at < NOW() - INTERVAL '35 days'`

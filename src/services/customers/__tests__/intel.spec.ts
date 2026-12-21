@@ -13,7 +13,8 @@ process.env.QR_SCAN_SECRET = "test-secret"
 import { getBakerNetworkDbPool } from "../../baker-network/db"
 import { buildAttribution, classifyTouch, sanitizeTouch } from "../../orders/attribution"
 import { ConsentError, currentChoices, parseChoices, recordChoices } from "../consent"
-import { CONSENT_BACKFILL_SQL, CONSENT_WORDING_DRAFTS_SQL, INTEL_DOWN_SQL, INTEL_SQL } from "../intel-sql"
+import customerJoining from "../../../jobs/customer-joining"
+import { CF_CROSS_EN, CF_CROSS_HI, CF_CROSS_REWORD_DOWN_SQL, CF_CROSS_REWORD_SQL, CONSENT_BACKFILL_SQL, CONSENT_WORDING_DRAFTS_SQL, INTEL_DOWN_SQL, INTEL_SQL } from "../intel-sql"
 import { JOINING_SQL } from "../joining-sql"
 import { dayHash, destination, isAutomated, scan } from "../qr"
 import { recordTouch, touchRow } from "../touches"
@@ -182,6 +183,29 @@ d("with a database", () => {
     ])
     expect(await scan({ token: "ffffffffffffffff", handle: "herbal-body-ubtan", link: "guide", ip: "", ua: "" })).toBe("https://pranajiva.in/shop/herbal-body-ubtan")
     expect(await scan({ token: "x'; drop", handle: "../../evil.com", link: "guide", ip: "", ua: "" })).toBe("https://pranajiva.in/shop")
+  })
+
+  it("clears visitor keys older than 35 days in the hourly job, not on a scan", async () => {
+    const [{ qr_token }] = await q(`SELECT qr_token FROM support.sample_requests WHERE id = '22222222-2222-4222-8222-222222222222'`)
+    await q(`INSERT INTO crm.qr_scans (token, parcel_kind, product_handle, link, visitor_day_hash, automated, scanned_at) VALUES ($1, 'sample', 'x', 'guide', 'oldkey0123456789', false, NOW() - interval '36 days')`, [qr_token])
+    await scan({ token: qr_token, handle: "herbal-body-ubtan", link: "guide", ip: "1.2.3.4", ua: "Mozilla/5.0 Mobile" })
+    expect(await q(`SELECT count(*)::int AS n FROM crm.qr_scans WHERE visitor_day_hash = 'oldkey0123456789'`)).toEqual([{ n: 1 }])
+    const error = jest.fn()
+    await customerJoining({ container: { resolve: () => ({ error }) } } as any)
+    expect(error).not.toHaveBeenCalled()
+    expect(await q(`SELECT count(*)::int AS n FROM crm.qr_scans WHERE visitor_day_hash IS NULL`)).toEqual([{ n: 1 }])
+    expect(await q(`SELECT count(*)::int AS n FROM crm.qr_scans WHERE visitor_day_hash IS NOT NULL`)).toEqual([{ n: 3 }])
+  })
+
+  it("rewords only the unapproved CrossFriend sister-brand draft", async () => {
+    await c.query(CF_CROSS_REWORD_DOWN_SQL)
+    expect((await q(`SELECT text_en FROM crm.consent_wording WHERE version = 'cf-cross-v1'`))[0].text_en).toContain("Ayurvedic personal care")
+    await c.query(CF_CROSS_REWORD_SQL)
+    await c.query(CF_CROSS_REWORD_SQL)
+    expect(await q(`SELECT text_en, text_hi, status FROM crm.consent_wording WHERE version = 'cf-cross-v1'`)).toEqual([{ text_en: CF_CROSS_EN, text_hi: CF_CROSS_HI, status: "draft" }])
+    await q(`UPDATE crm.consent_wording SET status = 'approved', approved_by = 'test', approved_at = NOW() WHERE version = 'cf-cross-v1'`)
+    await c.query(CF_CROSS_REWORD_DOWN_SQL)
+    expect((await q(`SELECT text_en FROM crm.consent_wording WHERE version = 'cf-cross-v1'`))[0].text_en).toBe(CF_CROSS_EN)
   })
 
   it("rolls back cleanly", async () => {
