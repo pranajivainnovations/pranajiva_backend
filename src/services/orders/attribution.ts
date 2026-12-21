@@ -24,7 +24,7 @@ export const ATTRIBUTION_RULES_VERSION = "attr-v1"
 export const ASSIST_WINDOW_DAYS = 30
 export const RETENTION_MONTHS = 12
 
-export type TouchClass = "ai" | "search" | "social" | "email" | "campaign" | "referral" | "direct" | "internal"
+export type TouchClass = "ai" | "search" | "social" | "email" | "qr" | "campaign" | "referral" | "direct" | "internal"
 export type Consent = "granted" | "declined" | "unset" | "unknown"
 
 export interface Touch {
@@ -32,6 +32,8 @@ export interface Touch {
   utmSource: string | null
   utmMedium: string | null
   utmCampaign: string | null
+  /** utm_content: on printed QR codes, the parcel's random token (never anything about the person). */
+  utmContent?: string | null
   landingPath: string | null
   landedAt: string | null
 }
@@ -41,7 +43,7 @@ export interface Classified extends Touch {
   provider: string | null
 }
 
-const OWN_HOSTS = ["pranajiva.in", "www.pranajiva.in", "api.razorpay.com", "checkout.razorpay.com"]
+const OWN_HOSTS = ["pranajiva.in", "www.pranajiva.in", "crossfriend.in", "www.crossfriend.in", "api.razorpay.com", "checkout.razorpay.com"]
 const SEARCH_HOSTS = [/(^|\.)google\.[a-z.]{2,8}$/, /(^|\.)bing\.com$/, /(^|\.)duckduckgo\.com$/, /(^|\.)yahoo\.com$/, /(^|\.)yandex\.[a-z.]{2,8}$/, /(^|\.)ecosia\.org$/, /(^|\.)baidu\.com$/, /^search\.brave\.com$/]
 const SOCIAL: Array<[RegExp, string]> = [
   [/(^|\.)instagram\.com$/, "Instagram"],
@@ -60,6 +62,8 @@ const SOCIAL_UTM: Record<string, string> = {
 }
 const SEARCH_UTM: Record<string, string> = { google: "Google", bing: "Bing" }
 const INTERNAL_UTM = ["pj_internal", "pj_measure_test"]
+/** Printed QR codes: the Print Kit's product guides (print_kit) and a sample's full-size link (sample). */
+const QR_UTM = ["print_kit", "sample"]
 
 const UTM = /^[a-z0-9._-]{1,100}$/
 const HOST = /^[a-z0-9.-]{1,253}$/
@@ -94,6 +98,7 @@ export function sanitizeTouch(raw: unknown, orderAt: Date): Touch | null {
     utmSource: clean(r.utmSource, UTM),
     utmMedium: clean(r.utmMedium, UTM),
     utmCampaign: clean(r.utmCampaign, UTM),
+    utmContent: clean(r.utmContent, UTM),
     landingPath: cleanPath(r.landingPath),
     landedAt,
   }
@@ -107,6 +112,7 @@ export function classifyTouch(t: Touch): Classified {
   const ai = aiProvider(t.host ?? "") ?? aiProvider(src ?? "")
   if (ai) return out("ai", ai)
   if (src) {
+    if (QR_UTM.includes(src)) return out("qr", "Printed QR code")
     if (t.utmMedium === "email" || t.utmMedium === "newsletter") return out("email", src)
     if (SOCIAL_UTM[src]) return out("social", SOCIAL_UTM[src])
     if (SEARCH_UTM[src] && (t.utmMedium === "organic" || !t.utmMedium)) return out("search", SEARCH_UTM[src])
@@ -122,14 +128,16 @@ export function classifyTouch(t: Touch): Classified {
 }
 
 const sourceKey = (c: Classified) => `${c.cls}:${c.provider ?? c.host ?? c.utmSource ?? ""}`
-const ASSISTABLE: TouchClass[] = ["ai", "search", "social", "email", "campaign", "referral"]
+const ASSISTABLE: TouchClass[] = ["ai", "search", "social", "email", "qr", "campaign", "referral"]
 
 export interface AttributionRow {
   consent: Consent
   primary: Classified | null
   assist: Classified | null
-  primaryClass: TouchClass | "not_captured"
+  primaryClass: TouchClass | "unknown" | "not_captured"
   evidence: "captured" | "none"
+  /** The first visit this browser noted with consent (up to 90 days back): first-touch, kept beside the primary. */
+  first?: Classified | null
 }
 
 /**
@@ -140,8 +148,10 @@ export function buildAttribution(input: unknown, orderAt: Date): AttributionRow 
   const r = (input && typeof input === "object" ? input : {}) as Record<string, unknown>
   const consent: Consent = r.consent === "granted" || r.consent === "declined" || r.consent === "unset" ? r.consent : "unknown"
   if (consent !== "granted") return { consent, primary: null, assist: null, primaryClass: "not_captured", evidence: "none" }
+  const first = firstTouch(r.first, orderAt)
   const p = sanitizeTouch(r.primary, orderAt)
-  if (!p) return { consent, primary: null, assist: null, primaryClass: "not_captured", evidence: "none" }
+  /* Consent given, but the visit's source cannot be known (accepted part-way through): Unknown, never Direct. */
+  if (!p) return { consent, primary: null, assist: null, primaryClass: "unknown", evidence: "none", first }
   const primary = classifyTouch(p)
   const from = orderAt.getTime() - ASSIST_WINDOW_DAYS * 864e5
   const before = primary.landedAt ? new Date(primary.landedAt).getTime() : orderAt.getTime()
@@ -156,10 +166,25 @@ export function buildAttribution(input: unknown, orderAt: Date): AttributionRow 
     .filter((e) => ASSISTABLE.includes(e.cls) && sourceKey(e) !== sourceKey(primary))
     .sort((a, b) => b.landedAt!.localeCompare(a.landedAt!))
   /* The most recent qualifying earlier visit: the one closest to the decision. */
-  return { consent, primary, assist: primary.cls === "internal" ? null : earlier[0] ?? null, primaryClass: primary.cls, evidence: "captured" }
+  return { consent, primary, assist: primary.cls === "internal" ? null : earlier[0] ?? null, primaryClass: primary.cls, evidence: "captured", first }
 }
 
-const COLS = (pfx: "primary" | "assist") =>
+export const FIRST_TOUCH_DAYS = 90
+
+/** The first-touch visit: same checks as any touch, but it may be up to 90 days old. */
+export function firstTouch(raw: unknown, at: Date): Classified | null {
+  if (!raw || typeof raw !== "object") return null
+  const r = raw as Record<string, unknown>
+  const t = sanitizeTouch({ ...r, landedAt: undefined }, at)
+  if (!t) return null
+  if (typeof r.landedAt === "string") {
+    const when = new Date(r.landedAt)
+    if (!Number.isNaN(when.getTime()) && when.getTime() >= at.getTime() - (FIRST_TOUCH_DAYS + 1) * 864e5 && when.getTime() <= at.getTime() + 5 * 6e4) t.landedAt = when.toISOString()
+  }
+  return t.landedAt ? classifyTouch(t) : null
+}
+
+const COLS = (pfx: "primary" | "assist" | "first") =>
   [`${pfx}_provider`, `${pfx}_host`, `${pfx}_utm_source`, `${pfx}_utm_medium`, `${pfx}_utm_campaign`, `${pfx}_landing_path`, `${pfx}_landed_at`]
 const VALS = (c: Classified | null) => (c ? [c.provider, c.host, c.utmSource, c.utmMedium, c.utmCampaign, c.landingPath, c.landedAt] : [null, null, null, null, null, null, null])
 
@@ -171,8 +196,10 @@ export async function recordOrderAttribution(client: PoolClient | { query: PoolC
   await client.query("SAVEPOINT order_attribution")
   try {
     const a = buildAttribution(input, orderAt)
-    const cols = ["order_id", "brand", "consent", "primary_class", ...COLS("primary"), "assist_class", ...COLS("assist"), "evidence", "rules_version", "set_by"]
-    const vals = [orderId, brand, a.consent, a.primaryClass, ...VALS(a.primary), a.assist?.cls ?? null, ...VALS(a.assist), a.evidence, ATTRIBUTION_RULES_VERSION, "checkout"]
+    const cols = ["order_id", "brand", "consent", "primary_class", ...COLS("primary"), "assist_class", ...COLS("assist"), "evidence", "rules_version", "set_by",
+      "primary_utm_content", "assist_utm_content", "first_class", ...COLS("first"), "first_utm_content"]
+    const vals = [orderId, brand, a.consent, a.primaryClass, ...VALS(a.primary), a.assist?.cls ?? null, ...VALS(a.assist), a.evidence, ATTRIBUTION_RULES_VERSION, "checkout",
+      a.primary?.utmContent ?? null, a.assist?.utmContent ?? null, a.first?.cls ?? null, ...VALS(a.first ?? null), a.first?.utmContent ?? null]
     await client.query(
       `INSERT INTO orders.order_attribution (${cols.join(", ")}) VALUES (${vals.map((_, i) => `$${i + 1}`).join(", ")}) ON CONFLICT (order_id) DO NOTHING`,
       vals
@@ -271,8 +298,8 @@ export async function rollUpAttribution(now = new Date(), months = RETENTION_MON
 /* ── Report: Business Impact → Orders by source ─────────────────────────────────────────────── */
 
 const CLASS_LABEL: Record<string, string> = {
-  ai: "AI assistant", search: "Search", social: "Social", email: "Email", campaign: "Campaign link", referral: "Other website",
-  direct: "Direct", internal: "Internal / test browser", not_captured: "Not captured",
+  ai: "AI assistant", search: "Search", social: "Social", email: "Email", qr: "Printed QR code", campaign: "Campaign link", referral: "Other website",
+  direct: "Direct", internal: "Internal / test browser", unknown: "Unknown (consent, source not known)", not_captured: "Not captured",
 }
 
 interface Money { orders: number; placedPaise: number; collectedPaise: number; refundedPaise: number; netPaise: number; unknownCollection: number }
@@ -331,7 +358,7 @@ export async function attributionView(brand: string, from: string, to: string, v
     if (!r.has_row) coverage.noRecord++
     else if (r.evidence === "log_reconstruction" || r.evidence === "manual") coverage.reconstructed++
     else if (r.consent !== "granted") coverage.noConsent++
-    else if (r.primary_class === "not_captured") coverage.consentNoSource++
+    else if (r.primary_class === "not_captured" || r.primary_class === "unknown") coverage.consentNoSource++
     else coverage.captured++
     if (r.has_row && r.assist_class) {
       const ap = r.assist_provider ?? r.assist_host ?? null

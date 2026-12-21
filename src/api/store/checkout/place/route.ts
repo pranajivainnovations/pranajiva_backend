@@ -1,5 +1,6 @@
 import type { MedusaRequest, MedusaResponse } from "@medusajs/medusa"
 
+import { recordChoicesQuietly } from "../../../../services/customers/consent"
 import { claimCart } from "../../../../services/orders/cart"
 import { OrderError, placeOrder } from "../../../../services/orders/order"
 import { isConfigured } from "../../../../services/orders/razorpay"
@@ -38,6 +39,8 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
     payment_method?: string
     /** Optional (Sprint 8 Phase E): where the visit came from; sent only with analytics consent. */
     attribution?: unknown
+    /* Optional marketing permission ticked at checkout; recorded only against approved wording. */
+    consent?: unknown
   }
 
   /* Anything but an explicit "cod" is prepaid. The brand's own config decides whether cod is
@@ -80,6 +83,7 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
     const cart = await claimCart({ cartId: body.cart_id, customerId })
 
     const { order } = await placeOrder({ cartId: cart.id, customerId, address, paymentMethod, attribution: body.attribution })
+    await recordChoicesQuietly(customerId, "checkout", body.consent)
 
     res.status(200).json({
       order: {

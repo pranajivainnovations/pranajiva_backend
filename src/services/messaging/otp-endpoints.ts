@@ -1,5 +1,6 @@
 import type { MedusaRequest, MedusaResponse } from "@medusajs/medusa"
 
+import { recordTouch } from "../customers/touches"
 import { issueCustomerSession } from "../crossfriend/customer-session"
 import { flowBlockedReason, getFlowConfig, resolveLoginFlow } from "./config"
 import { issueSignupBonus } from "../wallet/signup-bonus"
@@ -363,6 +364,9 @@ export async function handleOtpVerify(req: MedusaRequest, res: MedusaResponse): 
           console.error("[otp/verify] joining bonus failed", error)
         }
       }
+
+      /* Where this visit came from, if it is the customer's first sign-in on this brand. Fail-soft. */
+      await recordTouch({ customerId: session.customerId, brand: resolved.brand, event: "registration", input: (req.body as Record<string, unknown>)?.attribution, mobile })
 
       res.status(200).json({
         verified: true,

@@ -12,6 +12,8 @@ import {
   requestCampaignSample,
   samplesBackTomorrow,
 } from "../../../services/support/sample-campaigns"
+import { recordChoicesQuietly } from "../../../services/customers/consent"
+import { recordTouch } from "../../../services/customers/touches"
 
 /**
  * GET /store/sample-request — the free-sample campaigns open right now (Controlled Free Samples),
@@ -82,6 +84,12 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
         email: raw.email as string,
         marketingOptIn: Boolean(raw.marketingOptIn),
       })
+      /* Where the visit came from, and any permission ticked: both optional, both fail-soft, and
+         recorded only for a new request (a repeat returns the earlier one and records nothing). */
+      if (!result.existing && req.user?.customer_id) {
+        await recordTouch({ customerId: req.user.customer_id, brand: "pranajiva", event: "sample_request", ref: result.id, input: raw.attribution })
+        await recordChoicesQuietly(req.user.customer_id, "sample_form", raw.consent)
+      }
       res.status(result.existing ? 200 : 201).json({
         sampleRequest: result,
         message: result.existing
