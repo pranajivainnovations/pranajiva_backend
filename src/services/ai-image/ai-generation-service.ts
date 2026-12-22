@@ -44,8 +44,27 @@ function uuidv4(): string {
  * @returns GenerationResult with designs and metadata
  * @throws Error if generation fails at any critical step
  */
+/** Hard cap on images per generation, whatever the request or AI_IMAGE_COUNT says. */
+export const MAX_IMAGES_PER_GENERATION = 4
+
+/** Thrown when the locked allowance check finds nothing left. The route answers 403. */
+export class AllowanceExhaustedError extends Error {
+  constructor() {
+    super("NO_GENERATIONS_LEFT")
+    this.name = "AllowanceExhaustedError"
+  }
+}
+
 export async function generateCakeDesigns(
-  request: GenerationRequest
+  request: GenerationRequest,
+  opts: {
+    /**
+     * Writes the generation row only if the allowance still has room, under a per-customer lock
+     * (see reserveGeneration). Returns false when nothing is left. Without it the row is written
+     * directly, as before, for callers that do their own metering.
+     */
+    reserve?: (insert: (client: { query: Function }) => Promise<void>) => Promise<boolean>
+  } = {}
 ): Promise<GenerationResult> {
   const db = getAiStudioDbPool()
   const providerOverride = { provider: request.imageProvider, model: request.imageModel }
@@ -54,7 +73,7 @@ export async function generateCakeDesigns(
   const startTime = Date.now()
 
   // ── Step 1: Create generation record (status: pending) ─────────────────────
-  await db.query(
+  const insertGeneration = (client: { query: Function }) => client.query(
     `INSERT INTO ai_studio.generations
       (id, customer_id, prompt, style, occasion, flavor, zodiac_sign, zodiac_suggestion, provider, provider_model, status, created_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', NOW())`,
@@ -70,7 +89,13 @@ export async function generateCakeDesigns(
       config.provider,
       config.model,
     ]
-  )
+  ).then(() => undefined)
+
+  if (opts.reserve) {
+    if (!(await opts.reserve(insertGeneration))) throw new AllowanceExhaustedError()
+  } else {
+    await insertGeneration(db)
+  }
 
   try {
     // ── Step 2: Update status to processing ────────────────────────────────────
@@ -148,7 +173,10 @@ export async function generateCakeDesigns(
     })
 
     const provider = getImageProvider(providerOverride)
-    const imageCount = request.imageCount || config.imageCount
+    const imageCount = Math.min(
+      MAX_IMAGES_PER_GENERATION,
+      Math.max(1, Math.floor(request.imageCount || config.imageCount || 1))
+    )
 
     const options: GenerateOptions = {
       imageCount,
@@ -183,20 +211,18 @@ export async function generateCakeDesigns(
         // image actually depicts — a three tier heart cake looks nothing like a 0.5 kg round one, and
         // the prompt above already bakes them in. Without them a design can be adopted later and
         // priced as something it visibly isn't. See migration 1723300000000.
-        // is_public is set to true HERE rather than left to the column default (which is false).
-        // The image is generated at CrossFriend's expense, and a gallery that starts empty and stays
-        // empty is worth nothing to the next customer looking for ideas — the community showcase only
-        // exists if designs land in it by default. Customers can make any design private afterwards
-        // via /store/ai-studio/designs/:id/visibility, and a private design is still stored and still
-        // visible to the team for moderation; it is only hidden from the public gallery.
+        // is_public comes from the customer's own choice, made before generating (22 Dec 2026). The
+        // Studio tells them a shared design, including any name or message in the picture, is public
+        // and may appear in search engines; only an explicit tick publishes. Until then designs were
+        // public by default. Customers can still change it per design via
+        // /store/ai-studio/designs/:id/visibility, and the team can hide any design in OPS.
         //
-        // The column default is deliberately left at false: an INSERT that forgets this line should
-        // fail closed, not silently publish someone's cake.
+        // The column default stays false: an INSERT that forgets this fails closed.
         `INSERT INTO ai_studio.cake_designs
           (id, generation_id, customer_id, image_url, s3_key, image_index,
            prompt, compiled_prompt, style, occasion, flavor, zodiac_sign,
            provider, provider_model, tags, weight, tiers, shape, is_public, status, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, true, 'active', NOW(), NOW())`,
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 'active', NOW(), NOW())`,
         [
           designId,
           generationId,
@@ -216,6 +242,7 @@ export async function generateCakeDesigns(
           request.weight || null,
           request.tiers || null,
           request.shape || null,
+          request.shareToGallery === true,
         ]
       )
 
@@ -226,6 +253,7 @@ export async function generateCakeDesigns(
         description,
         style: request.style,
         compiledPrompt: fullPrompt,
+        isPublic: request.shareToGallery === true,
       })
     }
 

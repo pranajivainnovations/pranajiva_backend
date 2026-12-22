@@ -77,6 +77,91 @@ export async function getStudioLimits(brand: Brand = "crossfriend"): Promise<Stu
 
 const DEFAULT_FREE_SIGNED_IN = 10
 
+/**
+ * How long a generation that never finished keeps holding its slot. A real one takes well under two
+ * minutes; one left in pending/processing by a crashed process stops counting after this.
+ */
+const IN_FLIGHT_WINDOW_MINUTES = 15
+
+/**
+ * Generations that count against the allowance: finished ones, failed ones if the operator charges
+ * for them, and ones still running.
+ *
+ * Counting the running ones is what closes the concurrency gap (22 Dec 2026). Before, only finished
+ * generations counted, and a generation takes 30–90 seconds, so a customer with one left could send
+ * several requests at once and every one passed the check.
+ */
+async function countUsed(
+  db: { query: Function },
+  customerId: string,
+  chargeFailed: boolean
+): Promise<number> {
+  const { rows } = await db.query(
+    `SELECT COUNT(*)::int AS used
+       FROM ai_studio.generations
+      WHERE customer_id = $1
+        AND (status = 'completed'
+             OR ($2::boolean AND status = 'failed')
+             OR (status IN ('pending', 'processing')
+                 AND created_at > NOW() - make_interval(mins => $3::int)))`,
+    [customerId, chargeFailed, IN_FLIGHT_WINDOW_MINUTES]
+  )
+  return rows[0]?.used ?? 0
+}
+
+/**
+ * Checks the allowance and records the new generation as one locked step.
+ *
+ * getAllowance alone can't stop two requests that arrive together: both read the same count before
+ * either has written its row. Here a per-customer advisory lock is held from the count until the
+ * generation row is committed, so the second request waits, then sees the first one's row.
+ *
+ * `insert` must write the generation row (status pending) using the client it is given; that row is
+ * what the next count sees. Returns reserved: false with the current standing when nothing is left.
+ */
+export async function reserveGeneration(
+  customerId: string,
+  insert: (client: { query: Function }) => Promise<void>,
+  brand: Brand = "crossfriend"
+): Promise<{ reserved: true } | { reserved: false; allowance: Allowance }> {
+  const limits = await getStudioLimits(brand)
+  const pool = getWalletDbPool()
+  const grantedExtra = await sumGrants(pool, customerId)
+  const total = limits.freeSignedIn + grantedExtra
+
+  const client = await pool.connect()
+  try {
+    await client.query("BEGIN")
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+      `ai-studio-allowance:${customerId}`,
+    ])
+    const used = await countUsed(client, customerId, limits.chargeFailed)
+    if (used >= total) {
+      await client.query("ROLLBACK")
+      return {
+        reserved: false,
+        allowance: {
+          basePaid: limits.freeSignedIn,
+          grantedExtra,
+          total,
+          used,
+          remaining: 0,
+          allowed: false,
+          chargeFailed: limits.chargeFailed,
+        },
+      }
+    }
+    await insert(client)
+    await client.query("COMMIT")
+    return { reserved: true }
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {})
+    throw error
+  } finally {
+    client.release()
+  }
+}
+
 function asCount(value: unknown, fallback: number): number {
   const n = typeof value === "number" ? value : Number(value)
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback
@@ -109,16 +194,8 @@ export async function getAllowance(
    * who are briefly back to the base. That is the right way round: a failure in the generous half
    * should never be able to lock out the ordinary half.
    */
-  const { rows } = await pool.query(
-    `SELECT COUNT(*)::int AS used
-       FROM ai_studio.generations
-      WHERE customer_id = $1
-        AND (status = 'completed' OR ($2::boolean AND status = 'failed'))`,
-    [customerId, limits.chargeFailed]
-  )
-
+  const used = await countUsed(pool, customerId, limits.chargeFailed)
   const grantedExtra = await sumGrants(pool, customerId)
-  const used = rows[0]?.used ?? 0
   const total = limits.freeSignedIn + grantedExtra
   const remaining = Math.max(0, total - used)
 

@@ -12,7 +12,7 @@ import { GenerationRequest } from "./types"
 
 // ─── Cake-specific keywords to detect in prompts ─────────────────────────────
 
-const TIER_PATTERNS: [RegExp, string][] = [
+export const TIER_PATTERNS: [RegExp, string][] = [
   [/\b(single|1)\s*tier/i, "1-tier"],
   [/\b(two|2)\s*tier/i, "2-tier"],
   [/\b(three|3)\s*tier/i, "3-tier"],
@@ -21,12 +21,12 @@ const TIER_PATTERNS: [RegExp, string][] = [
   [/\bmulti[\s-]?tier/i, "multi-tier"],
 ]
 
-const SHAPE_KEYWORDS: string[] = [
+export const SHAPE_KEYWORDS: string[] = [
   "round", "square", "heart", "oval", "hexagonal", "rectangular",
   "tall", "flat", "sculpted", "geometric",
 ]
 
-const DECORATION_KEYWORDS: string[] = [
+export const DECORATION_KEYWORDS: string[] = [
   "floral", "flowers", "roses", "sunflower", "lily", "orchid", "daisy",
   "gold", "silver", "metallic", "shimmer", "glitter", "sparkle",
   "drip", "ganache", "buttercream", "fondant", "cream",
@@ -42,7 +42,7 @@ const DECORATION_KEYWORDS: string[] = [
   "piping", "hand-painted", "brush-stroke",
 ]
 
-const COLOR_KEYWORDS: string[] = [
+export const COLOR_KEYWORDS: string[] = [
   "pink", "red", "blue", "purple", "violet", "lavender",
   "green", "sage", "mint", "teal", "turquoise",
   "yellow", "orange", "peach", "coral",
@@ -52,7 +52,7 @@ const COLOR_KEYWORDS: string[] = [
   "rose gold", "champagne", "blush",
 ]
 
-const THEME_KEYWORDS: string[] = [
+export const THEME_KEYWORDS: string[] = [
   "unicorn", "princess", "prince", "castle", "fairy",
   "superhero", "spiderman", "batman", "avengers",
   "disney", "frozen", "elsa", "mickey", "minnie",

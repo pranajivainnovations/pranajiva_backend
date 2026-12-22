@@ -1,4 +1,5 @@
 import type { MedusaRequest, MedusaResponse } from "@medusajs/medusa"
+import { publicDesignText } from "../../../../../services/ai-studio/public-design-text"
 import { getAiStudioDbPool } from "../../../../../services/ai-image/db"
 
 /**
@@ -53,8 +54,8 @@ export async function GET(req: MedusaRequest, res: MedusaResponse) {
 
     const result = await db.query(
       `SELECT
-        cd.id, cd.image_url, cd.prompt, cd.compiled_prompt, cd.style, cd.occasion, cd.flavor,
-        cd.weight, cd.tiers, cd.shape,
+        cd.id, cd.image_url, cd.style, cd.occasion, cd.flavor,
+        cd.weight, cd.tiers, cd.shape, cd.tags,
         cd.view_count, cd.save_count, cd.comment_count,
         cd.created_at,
         (dl.id IS NOT NULL) AS is_liked
@@ -75,11 +76,14 @@ export async function GET(req: MedusaRequest, res: MedusaResponse) {
       return res.status(404).json({ message: "Design not found" })
     }
 
+    // Attribute-only wording; the customer's prompt never leaves (see public-design-text.ts).
+    const text = publicDesignText(row)
     const design = {
       id: row.id,
       imageUrl: row.image_url,
-      prompt: row.prompt,
-      compiledPrompt: row.compiled_prompt || undefined,
+      title: text.title,
+      description: text.description,
+      prompt: text.description,
       style: row.style,
       occasion: row.occasion,
       flavor: row.flavor,
@@ -96,7 +100,7 @@ export async function GET(req: MedusaRequest, res: MedusaResponse) {
     // Same occasion where there is one, otherwise simply the most recent. Excludes the design
     // itself so a page never links to where the reader already is.
     const siblingResult = await db.query(
-      `SELECT cd.id, cd.image_url, cd.prompt, cd.occasion
+      `SELECT cd.id, cd.image_url, cd.occasion, cd.style, cd.flavor, cd.shape, cd.tiers, cd.weight, cd.tags
        FROM ai_studio.cake_designs cd
        WHERE cd.id != $1::uuid
          AND cd.status = 'active'
@@ -111,12 +115,10 @@ export async function GET(req: MedusaRequest, res: MedusaResponse) {
 
     return res.status(200).json({
       design,
-      siblings: siblingResult.rows.map((s) => ({
-        id: s.id,
-        imageUrl: s.image_url,
-        prompt: s.prompt,
-        occasion: s.occasion,
-      })),
+      siblings: siblingResult.rows.map((s) => {
+        const t = publicDesignText(s)
+        return { id: s.id, imageUrl: s.image_url, title: t.title, prompt: t.title, occasion: s.occasion }
+      }),
     })
   } catch (error) {
     console.error("[Design API] Error:", error)

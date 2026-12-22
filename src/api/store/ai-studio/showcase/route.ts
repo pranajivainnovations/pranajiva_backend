@@ -1,4 +1,5 @@
 import type { MedusaRequest, MedusaResponse } from "@medusajs/medusa"
+import { publicDesignText } from "../../../../services/ai-studio/public-design-text"
 import { getAiStudioDbPool } from "../../../../services/ai-image/db"
 
 /**
@@ -104,8 +105,8 @@ export async function GET(req: MedusaRequest, res: MedusaResponse) {
 
     const result = await db.query(
       `SELECT
-        cd.id, cd.image_url, cd.prompt, cd.compiled_prompt, cd.style, cd.occasion, cd.flavor,
-        cd.weight, cd.tiers, cd.shape,
+        cd.id, cd.image_url, cd.style, cd.occasion, cd.flavor,
+        cd.weight, cd.tiers, cd.shape, cd.tags,
         cd.view_count, cd.save_count, cd.comment_count,
         cd.created_at,
         (dl.id IS NOT NULL) AS is_liked
@@ -118,14 +119,17 @@ export async function GET(req: MedusaRequest, res: MedusaResponse) {
       [...params, requestingCustomerId, limit, offset]
     )
 
-    const designs = result.rows.map((row) => ({
+    const designs = result.rows.map((row) => {
+      const text = publicDesignText(row)
+      return {
       id: row.id,
       imageUrl: row.image_url,
-      prompt: row.prompt,
-      // Public by design — visitors can copy the exact prompt that produced
-      // this image and reuse it elsewhere. Older designs predate this column
-      // and will simply have none to show.
-      compiledPrompt: row.compiled_prompt || undefined,
+      // Never the customer's own prompt (22 Dec 2026): prompts carry names, messages and birthdays.
+      // `prompt` keeps its name so older storefront builds keep working, but now holds the same
+      // attribute-only description as `description`. compiledPrompt is no longer sent.
+      title: text.title,
+      description: text.description,
+      prompt: text.description,
       style: row.style,
       occasion: row.occasion,
       flavor: row.flavor,
@@ -139,7 +143,8 @@ export async function GET(req: MedusaRequest, res: MedusaResponse) {
       viewCount: row.view_count || 0,
       isLiked: Boolean(row.is_liked),
       createdAt: row.created_at,
-    }))
+      }
+    })
 
     return res.status(200).json({
       designs,

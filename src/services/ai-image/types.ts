@@ -81,6 +81,11 @@ export interface GenerationRequest {
   /** Only present when the customer gave a real birthdate (not the seasonal fallback) */
   age?: number
   imageCount?: number
+  /**
+   * The customer ticked "share in the public gallery" before generating. Only an explicit true
+   * publishes; anything else keeps the designs private (22 Dec 2026).
+   */
+  shareToGallery?: boolean
   /** Optional per-request provider choice (e.g. a UI model picker) — falls back to AI_IMAGE_PROVIDER env default when omitted */
   imageProvider?: string
   /** Optional per-request model choice — must be on that provider's request-allowlist (see provider-factory.ts) or it's ignored */
@@ -134,4 +139,6 @@ export interface DesignOutput {
   /** The exact compiled prompt sent to the image provider — shown publicly so
    * visitors can reuse it in other tools, not just the raw customer input. */
   compiledPrompt?: string
+  /** Whether the design is in the public gallery — what the customer chose before generating. */
+  isPublic?: boolean
 }

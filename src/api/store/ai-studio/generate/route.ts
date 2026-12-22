@@ -1,7 +1,10 @@
 import type { MedusaRequest, MedusaResponse } from "@medusajs/medusa"
-import { generateCakeDesigns } from "../../../../services/ai-image/ai-generation-service"
+import {
+  AllowanceExhaustedError,
+  generateCakeDesigns,
+} from "../../../../services/ai-image/ai-generation-service"
 import type { GenerationRequest } from "../../../../services/ai-image/types"
-import { getAllowance } from "../../../../services/ai-studio/allowance"
+import { getAllowance, reserveGeneration } from "../../../../services/ai-studio/allowance"
 
 /**
  * POST /store/ai-studio/generate
@@ -81,6 +84,7 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
       imageProvider,
       imageModel,
       referenceUploadId,
+      shareToGallery,
     } = req.body as {
       prompt?: string
       style?: string
@@ -97,6 +101,7 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
       imageProvider?: string
       imageModel?: string
       referenceUploadId?: string
+      shareToGallery?: boolean
     }
 
     const hasReferenceImage = typeof referenceUploadId === "string" && referenceUploadId.length > 0
@@ -149,6 +154,8 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
       imageProvider: typeof imageProvider === "string" ? imageProvider : undefined,
       imageModel: typeof imageModel === "string" ? imageModel : undefined,
       referenceUploadId: hasReferenceImage ? referenceUploadId : undefined,
+      // Strictly true: a string "true" or a missing field keeps the designs private.
+      shareToGallery: shareToGallery === true,
     }
 
     // ── 4. Allowance ───────────────────────────────────────────────────────────
@@ -178,7 +185,10 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
     // TODO: Add rate limiting check here (Phase 3)
     // TODO: Add generation lock here (Phase 3)
 
-    const result = await generateCakeDesigns(generationRequest)
+    // The check above is the fast answer; this is the one that holds when requests arrive together.
+    const result = await generateCakeDesigns(generationRequest, {
+      reserve: async (insert) => (await reserveGeneration(customerId, insert)).reserved,
+    })
 
     // TODO: Release generation lock here (Phase 3)
 
@@ -201,6 +211,18 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
       generationsTotal: after?.total ?? null,
     })
   } catch (error) {
+    if (error instanceof AllowanceExhaustedError) {
+      const now = await getAllowance(req.user?.customer_id as string).catch(() => null)
+      return res.status(403).json({
+        success: false,
+        error:
+          "You have used all your design generations. Talk to us and we can add more to your account.",
+        code: "NO_GENERATIONS_LEFT",
+        generationsUsed: now?.used ?? null,
+        generationsTotal: now?.total ?? null,
+        generationsRemaining: 0,
+      })
+    }
     const errorMessage = error instanceof Error ? error.message : "Unknown error"
 
     console.error("[API /store/ai-studio/generate] Error:", errorMessage)
