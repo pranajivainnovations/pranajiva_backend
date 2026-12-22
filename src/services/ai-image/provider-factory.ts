@@ -26,7 +26,7 @@ const KNOWN_PROVIDERS = ["replicate", "openai", "gemini", "stability"] as const
 // model" (untrusted — never let arbitrary client input reach a paid API).
 const ALLOWED_REQUEST_MODELS: Record<string, string[]> = {
   replicate: ["black-forest-labs/flux-1.1-pro"],
-  openai: ["gpt-image-1", "dall-e-3", "dall-e-2"],
+  openai: ["gpt-image-2", "dall-e-3", "dall-e-2"], // gpt-image-1 was shut down by OpenAI on 23 Oct 2026
   gemini: ["gemini-2.5-flash-image"],
   stability: ["stable-diffusion-xl"],
 }
@@ -51,7 +51,7 @@ export function getProviderConfig(override?: ProviderOverride): ProviderConfig {
       break
     case "openai":
       apiKey = process.env.OPENAI_API_KEY || ""
-      defaultModel = "gpt-image-1"
+      defaultModel = "gpt-image-2"
       break
     case "gemini":
       apiKey = process.env.GEMINI_API_KEY || ""
