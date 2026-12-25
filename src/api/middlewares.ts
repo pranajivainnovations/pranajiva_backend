@@ -2,6 +2,8 @@ import type { MiddlewaresConfig } from "@medusajs/medusa"
 import type { NextFunction, Request, Response } from "express"
 import express from "express"
 
+import { applyAvailability, availabilityRules } from "../services/stock/availability"
+
 /**
  * One exception to Medusa's JSON body parsing: the Razorpay webhook.
  *
@@ -30,8 +32,32 @@ const keepRawBody = [
   },
 ]
 
+/**
+ * PranaJiva availability on Medusa's public product responses (services/stock/availability.ts):
+ * paused sizes unavailable, promotion-only sizes hidden, and — once Stock tracking is on — a size is
+ * never "sold out" just because none are on the shelf. Loads its rules first (cached 30 s) and never
+ * fails the request: on any error the response is Medusa's own.
+ */
+async function pranajivaAvailability(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const rules = await availabilityRules()
+    if (rules) {
+      const json = res.json.bind(res)
+      ;(res as any).json = (body: unknown) => json(applyAvailability(body, rules))
+    }
+  } catch {
+    /* Untouched response. */
+  }
+  next()
+}
+
 export const config: MiddlewaresConfig = {
   routes: [
+    {
+      matcher: /^\/store\/products/,
+      method: ["GET"],
+      middlewares: [pranajivaAvailability],
+    },
     {
       matcher: "/hooks/razorpay",
       method: ["POST"],

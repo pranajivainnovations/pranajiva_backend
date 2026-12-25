@@ -1,7 +1,7 @@
 import type { MedusaRequest, MedusaResponse } from "@medusajs/medusa"
 
 import { recordChoicesQuietly } from "../../../../services/customers/consent"
-import { claimCart } from "../../../../services/orders/cart"
+import { attachOffers, claimCart, getCart } from "../../../../services/orders/cart"
 import { OrderError, placeOrder } from "../../../../services/orders/order"
 import { isConfigured } from "../../../../services/orders/razorpay"
 
@@ -41,6 +41,8 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
     attribution?: unknown
     /* Optional marketing permission ticked at checkout; recorded only against approved wording. */
     consent?: unknown
+    /** The offers the customer was shown (cart.offers.signature); "" when none were shown. */
+    offer_signature?: unknown
   }
 
   /* Anything but an explicit "cod" is prepaid. The brand's own config decides whether cod is
@@ -82,7 +84,10 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
        cart, whose id may differ from the one the browser sent. */
     const cart = await claimCart({ cartId: body.cart_id, customerId })
 
-    const { order } = await placeOrder({ cartId: cart.id, customerId, address, paymentMethod, attribution: body.attribution })
+    const offerSignature = typeof body.offer_signature === "string" ? body.offer_signature : null
+    const { order } = await placeOrder({
+      cartId: cart.id, customerId, address, paymentMethod, attribution: body.attribution, offerSignature,
+    })
     await recordChoicesQuietly(customerId, "checkout", body.consent)
 
     res.status(200).json({
@@ -119,6 +124,13 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
     })
   } catch (error) {
     if (error instanceof OrderError) {
+      if (error.code === "offers_changed") {
+        /* The cart as it is now, so the page can show what changed before the customer pays. */
+        const fresh = await getCart(String(body.cart_id)).catch(() => null)
+        const cart = fresh ? await attachOffers(fresh, { phone: String((address as any).phone ?? "") }) : null
+        res.status(409).json({ error: error.message, code: error.code, cart })
+        return
+      }
       res.status(error.status).json({ error: error.message, code: error.code })
       return
     }

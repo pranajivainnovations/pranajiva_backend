@@ -7,6 +7,8 @@ import { notifyOrderStatusDetached } from "./notify"
 import { onOrderCancelledDetached, onOrderPaidDetached } from "./growth"
 import { recordOrderAttribution } from "./attribution"
 import { recordRazorpayCollection } from "./payments"
+import { confirmRedemptions, offersForCart, reserveRedemptions } from "../offers/store"
+import type { Evaluation } from "../offers/evaluate"
 
 /**
  * Orders.
@@ -43,7 +45,7 @@ export interface PlacedOrder {
 }
 
 export class OrderError extends Error {
-  constructor(public code: string, message: string, public status = 400) {
+  constructor(public code: string, message: string, public status = 400, public detail?: Record<string, unknown>) {
     super(message)
     this.name = "OrderError"
   }
@@ -72,6 +74,12 @@ export async function placeOrder(input: {
   paymentMethod?: PaymentMethod
   /** Optional, untrusted: where the visit came from (Sprint 8 Phase E). Never blocks the order. */
   attribution?: unknown
+  /**
+   * The offers the customer was shown (Cart.offers.signature). When given and no longer true — a gift
+   * ran out, a campaign was paused or changed — the order is not placed and the customer sees the
+   * updated cart before paying. Not a block: pressing pay again places it with what is true now.
+   */
+  offerSignature?: string | null
 }): Promise<{ order: PlacedOrder; cart: Cart }> {
   const paymentMethod: PaymentMethod = input.paymentMethod === "cod" ? "cod" : "razorpay"
   const cart = await getCart(input.cartId)
@@ -111,6 +119,23 @@ export async function placeOrder(input: {
       "nothing_to_pay",
       "This order is fully covered by your credit. Please contact us to place it."
     )
+  }
+
+  /* Offers (PranaJiva, switch on). Never throws: no offers is the fallback. Evaluated outside the
+     lock; reserveRedemptions re-checks every limit under the campaign row lock. */
+  const phone = normalisePhone((input.address as any)?.phone)
+  const now = new Date()
+  const offers: Evaluation = await offersForCart({
+    cartId: cart.id,
+    brand: cart.brand,
+    customerId: input.customerId,
+    phone,
+    paymentMethod,
+    items: cart.items,
+    now,
+  })
+  if (typeof input.offerSignature === "string" && input.offerSignature !== offers.signature) {
+    throw offersChanged()
   }
 
   const pool = getOrdersDbPool()
@@ -163,6 +188,15 @@ export async function placeOrder(input: {
            FROM orders.cart_items ci WHERE ci.id = $2`,
         [order.id, item.id, item.title]
       )
+    }
+
+    if (cart.brand === "pranajiva") {
+      await recordOfferLines(client, order.id, offers, {
+        customerId: input.customerId,
+        phone,
+        paymentMethod,
+        now,
+      })
     }
 
     await client.query(
@@ -261,6 +295,106 @@ export async function placeOrder(input: {
  * a different cart — or an amount edited between creation and payment — would confirm an order that
  * was never paid for in full.
  */
+function offersChanged(): OrderError {
+  return new OrderError(
+    "offers_changed",
+    "The offers on your cart have changed. Please check your cart and place the order again.",
+    409
+  )
+}
+
+/** Ten digits, for matching one person across orders. Null when there is nothing usable. */
+function normalisePhone(raw: unknown): string | null {
+  const digits = String(raw ?? "").replace(/\D/g, "")
+  return digits.length >= 10 ? digits.slice(-10) : null
+}
+
+/**
+ * Inside placement's transaction (PranaJiva only):
+ *   1. redemptions for every applied offer, counted against limits under the campaign lock — a limit
+ *      reached since the cart was shown rolls the order back with offers_changed;
+ *   2. each gift as a real ₹0 order line (list price, campaign, redemption), so Production, dispatch
+ *      and the packing list see it like any other line;
+ *   3. list price and a manufacturing-cost snapshot on every catalogue line, for margins later.
+ *
+ * Step 3 runs under a savepoint and is best effort: a cost that cannot be worked out is recorded as
+ * unknown, never a reason the order fails. Before the Offers migration, offers are off (step 1 and 2
+ * have nothing to do) and step 3 quietly does nothing.
+ */
+async function recordOfferLines(
+  client: Client,
+  orderId: string,
+  offers: Evaluation,
+  who: { customerId: string; phone: string | null; paymentMethod: PaymentMethod; now: Date }
+): Promise<void> {
+  if (offers.applied.length) {
+    const ids = await reserveRedemptions(client, {
+      orderId,
+      applied: offers.applied,
+      customerId: who.customerId,
+      phone: who.phone,
+      paymentMethod: who.paymentMethod,
+      now: who.now,
+    })
+    if (!ids) throw offersChanged()
+
+    for (const a of offers.applied) {
+      for (const g of a.gifts) {
+        await client.query(
+          `INSERT INTO orders.order_items
+             (order_id, kind, ref_id, title, qty, unit_price_paise, spec,
+              list_unit_price_paise, is_complimentary, offer_campaign_id, offer_redemption_id)
+           VALUES ($1, 'catalogue', $2, $3, $4, 0, $5, $6, TRUE, $7::uuid, $8::uuid)`,
+          [
+            orderId,
+            g.variantId,
+            g.title,
+            g.qty,
+            JSON.stringify({
+              title: g.title,
+              thumbnail: g.thumbnail,
+              complimentary: true,
+              offer: { ref: a.ref, title: a.title },
+            }),
+            g.listUnitPaise,
+            a.campaignId,
+            ids.get(a.campaignId),
+          ]
+        )
+      }
+    }
+  }
+
+  await client.query("SAVEPOINT order_costs")
+  try {
+    await client.query(
+      `UPDATE orders.order_items oi
+          SET list_unit_price_paise = COALESCE(oi.list_unit_price_paise, oi.unit_price_paise),
+              cost_snapshot = c.est,
+              unit_cost_paise = (c.est->>'totalPaise')::numeric::int
+         FROM (SELECT id, pranajiva.estimate_unit_cost(ref_id) AS est
+                 FROM orders.order_items WHERE order_id = $1 AND kind = 'catalogue') c
+        WHERE oi.id = c.id`,
+      [orderId]
+    )
+    if (offers.applied.length) {
+      /* Gift cost per redemption, only when every gift line's cost is known. */
+      await client.query(
+        `UPDATE offers.redemptions r
+            SET gift_cost_paise = s.cost
+           FROM (SELECT offer_redemption_id AS id,
+                        CASE WHEN bool_and(unit_cost_paise IS NOT NULL) THEN sum(unit_cost_paise * qty)::int END AS cost
+                   FROM orders.order_items WHERE order_id = $1 AND is_complimentary GROUP BY 1) s
+          WHERE r.id = s.id`,
+        [orderId]
+      )
+    }
+    await client.query("RELEASE SAVEPOINT order_costs")
+  } catch {
+    await client.query("ROLLBACK TO SAVEPOINT order_costs")
+  }
+}
+
 export async function markOrderPaid(input: {
   razorpayOrderId: string
   razorpayPaymentId?: string | null
@@ -323,6 +457,16 @@ export async function markOrderPaid(input: {
       amountPaise: Number(order.payable_paise),
       actor: input.actor ?? "system",
     })
+
+    /* Gifts held for this card payment are now the customer's. Under a savepoint: before the Offers
+       migration there is nothing to confirm, and that must never stand between a payment and its order. */
+    await client.query("SAVEPOINT offer_confirm")
+    try {
+      await confirmRedemptions(client, order.id)
+      await client.query("RELEASE SAVEPOINT offer_confirm")
+    } catch {
+      await client.query("ROLLBACK TO SAVEPOINT offer_confirm")
+    }
 
     await recordEvent(
       client as unknown as Client,

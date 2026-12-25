@@ -68,8 +68,8 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
       pincode: cart.pincode,
       /* What they would pay with no credit, and what credit is allowed to cover. The cap lives in
          the wallet service, which reads it from the versioned economics config — not from here. */
-      payablePaise: cart.subtotalPaise + cart.deliveryPaise,
-      redeemablePaise: cart.subtotalPaise,
+      payablePaise: cart.subtotalPaise + cart.deliveryPaise - cart.discountPaise,
+      redeemablePaise: cart.subtotalPaise - cart.discountPaise,
     })
 
     const fresh = await getCart(cart.id)

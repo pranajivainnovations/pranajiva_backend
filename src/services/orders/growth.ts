@@ -48,10 +48,11 @@ function brandOf(value: string | null | undefined): Brand {
 export async function onOrderPaid(orderId: string): Promise<GrantOutcome> {
   try {
     const { rows } = await getOrdersDbPool().query(
-      `SELECT id, customer_id, brand, payable_paise, subtotal_paise, delivery_paise,
-              payment_method, address
-         FROM orders.orders
-        WHERE id = $1::uuid`,
+      `SELECT o.id, o.customer_id, o.brand, o.payable_paise, o.subtotal_paise, o.delivery_paise,
+              o.payment_method, o.address,
+              COALESCE((to_jsonb(o)->>'discount_paise')::int, 0) AS discount_paise
+         FROM orders.orders o
+        WHERE o.id = $1::uuid`,
       [orderId]
     )
     if (!rows.length) return { granted: false, reason: "no_such_order" }
@@ -75,7 +76,9 @@ export async function onOrderPaid(orderId: string): Promise<GrantOutcome> {
        * screen and would be right to complain. Referral commission takes the opposite view for a
        * different reason — see referral-payout.
        */
-      totalPaise: Number(order.subtotal_paise ?? 0) + Number(order.delivery_paise ?? 0),
+      /* Offer discounts come off (free gifts are ₹0 lines and were never in the subtotal). */
+      totalPaise:
+        Number(order.subtotal_paise ?? 0) - Number(order.discount_paise ?? 0) + Number(order.delivery_paise ?? 0),
       /**
        * Paid before it shipped, or paid at the door.
        *

@@ -2,6 +2,7 @@ import type { MedusaRequest, MedusaResponse } from "@medusajs/medusa"
 
 import {
   attachCreditQuote,
+  attachOffers,
   getCart,
   getOrCreateCart,
   type Brand,
@@ -30,7 +31,7 @@ import {
  * that was not found stays not found rather than turning into a quote failure.
  */
 export async function quoted(cart: Cart | null): Promise<Cart | null> {
-  return cart ? attachCreditQuote(cart) : null
+  return cart ? attachOffers(await attachCreditQuote(cart)) : null
 }
 
 function brandOf(req: MedusaRequest): Brand {

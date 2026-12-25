@@ -1,4 +1,6 @@
 import { getOrdersDbPool } from "./db"
+import { releaseRedemptions } from "../offers/store"
+import { recordDispatch } from "../stock"
 import { recordEvent } from "./order"
 import { notifyOrderStatusDetached } from "./notify"
 import { onOrderCancelledDetached } from "./growth"
@@ -313,6 +315,18 @@ export async function moveOrderStatus(input: {
    */
   /* A cancelled order takes back what it earned — the wallet decides reclaim or write-off. */
   if (input.next === "cancelled") onOrderCancelledDetached(input.orderId)
+
+  if (rows[0].brand === "pranajiva") {
+    /* Offer gifts on a cancelled order stop counting against the campaign's limits. Never throws. */
+    if (input.next === "cancelled") await releaseRedemptions(input.orderId, "order cancelled")
+    /**
+     * "On the way" is PranaJiva's hand-over to the courier — there is no later step — so it is when
+     * the units leave physical stock (only while Stock tracking is on). Once per order and size;
+     * never throws and never undoes the move. Cancelling afterwards does not put anything back:
+     * returned parcels are checked and restocked by a person in OPS.
+     */
+    if (input.next === "out_for_delivery") await recordDispatch(input.orderId, input.actorEmail ?? input.opsUserId)
+  }
 
   notifyOrderStatusDetached({ orderId: input.orderId, status: input.next })
 

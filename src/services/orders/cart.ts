@@ -2,6 +2,8 @@ import { getOrdersDbPool } from "./db"
 import { evaluatePrice, persistEvaluation } from "../pricing/pricing-engine"
 import { getCartCredit, quoteCartCredit } from "../wallet/cart-credit"
 import { getEffectiveConfig } from "../wallet/reward-config"
+import { offersForCart, recordCartDaily } from "../offers/store"
+import type { AppliedOffer, GiftChoice, GiftLine, NearOffer, SkippedOffer } from "../offers/evaluate"
 
 /**
  * The cart.
@@ -54,7 +56,15 @@ export interface Cart {
   /** From the brand's fulfilment config. Zero everywhere today, and a setting rather than a rule. */
   deliveryPaise: number
   creditAppliedPaise: number
+  /** Offer discounts. Always 0 in Phase 1 (gifts only); part of the total so Phase 2 changes nothing here. */
+  discountPaise: number
   payablePaise: number
+  /**
+   * Offers on this cart (PranaJiva, when the Offers switch is on). Attached at the route boundary by
+   * attachOffers, like credit. Gifts are shown at ₹0 and are not cart lines: placement adds them to
+   * the order from the same evaluation, so a gift can never be bought, edited or carried by itself.
+   */
+  offers?: CartOffers | null
   /**
    * What the customer could spend here, for the screen to explain itself.
    *
@@ -80,6 +90,16 @@ export interface CreditQuote {
   limitedBy: "balance" | "cap" | "order" | "nothing_to_apply"
   /** The redemption cap as a whole percentage, so the screen can name the rule it is explaining. */
   capPercent: number
+}
+
+export interface CartOffers {
+  applied: AppliedOffer[]
+  gifts: GiftLine[]
+  choices: GiftChoice[]
+  near: NearOffer[]
+  skipped: SkippedOffer[]
+  /** Sent back with the order; a mismatch means the offers changed and the customer is shown why. */
+  signature: string
 }
 
 type Client = {
@@ -214,6 +234,7 @@ function shape(
   }))
 
   const subtotalPaise = shaped.reduce((sum, i) => sum + i.linePaise, 0)
+  const discountPaise = 0
 
   return {
     id: cart.id,
@@ -225,9 +246,10 @@ function shape(
     subtotalPaise,
     deliveryPaise,
     creditAppliedPaise,
+    discountPaise,
     /* Floored at zero: credit can never make an order owe the customer money. The same rule is a
        CHECK constraint on orders.orders, so this is the screen agreeing with the database. */
-    payablePaise: Math.max(0, subtotalPaise + deliveryPaise - creditAppliedPaise),
+    payablePaise: Math.max(0, subtotalPaise + deliveryPaise - discountPaise - creditAppliedPaise),
   }
 }
 
@@ -459,6 +481,10 @@ export async function addItem(input: {
       throw new CartError("cart_closed", "That cart has already been ordered.")
     }
 
+    if (input.kind === "catalogue" && (await promotionOnly(c, input.refId))) {
+      throw new CartError("not_purchasable", "That size comes free with an offer and cannot be bought on its own.")
+    }
+
     const priced = await resolvePrice({
       kind: input.kind,
       refId: input.refId,
@@ -611,6 +637,26 @@ export async function claimCart(input: { cartId: string; customerId: string }): 
   })
 }
 
+/**
+ * A size made only for offers (a gift refill, a trial pack). Before the Offers migration the table
+ * does not exist, which reads as "no" — today's behaviour. Runs inside the cart transaction, so a
+ * failed read is caught under a savepoint and cannot abort it.
+ */
+async function promotionOnly(c: Client, variantId: string): Promise<boolean> {
+  await c.query("SAVEPOINT promo_only")
+  try {
+    const { rows } = await c.query(
+      `SELECT promotion_only FROM pranajiva.variant_controls WHERE variant_id = $1`,
+      [variantId]
+    )
+    await c.query("RELEASE SAVEPOINT promo_only")
+    return rows[0]?.promotion_only === true
+  } catch {
+    await c.query("ROLLBACK TO SAVEPOINT promo_only")
+    return false
+  }
+}
+
 function clampQty(qty: number): number {
   const n = Math.floor(Number(qty) || 0)
   return Math.max(1, Math.min(MAX_QTY, n))
@@ -646,8 +692,9 @@ export async function attachCreditQuote(cart: Cart): Promise<Cart> {
       pincode: cart.pincode,
       /* Measured against what they would actually pay, matching /store/cart/credit exactly. A quote
          computed against a different base than the apply would offer a number the apply refuses. */
-      payablePaise: cart.subtotalPaise + cart.deliveryPaise,
-      redeemablePaise: cart.subtotalPaise,
+      payablePaise: cart.subtotalPaise + cart.deliveryPaise - cart.discountPaise,
+      /* Credit goes on what is actually paid for: never on a discount, never on a free gift. */
+      redeemablePaise: cart.subtotalPaise - cart.discountPaise,
     })
 
     return {
@@ -666,5 +713,36 @@ export async function attachCreditQuote(cart: Cart): Promise<Cart> {
         (error instanceof Error ? error.message : String(error))
     )
     return { ...cart, credit: null }
+  }
+}
+
+/**
+ * Attach the offers this cart qualifies for, nearly qualifies for, or was refused (with the reason).
+ *
+ * Same placement as the credit quote and for the same reason: it reads outside the cart lock, and it
+ * never fails the cart — offersForCart returns "no offers" on any error. With the switch off, or for
+ * CrossFriend, the cart is exactly what it was before offers existed.
+ */
+export async function attachOffers(cart: Cart, who?: { phone?: string | null }): Promise<Cart> {
+  if (!cart || cart.brand !== "pranajiva") return cart
+  const ev = await offersForCart({
+    cartId: cart.id,
+    brand: cart.brand,
+    customerId: cart.customerId,
+    phone: who?.phone ?? null,
+    items: cart.items,
+  })
+  if (!ev.applied.length && !ev.near.length && !ev.skipped.length) return { ...cart, offers: null }
+  void recordCartDaily(cart.id, ev)
+  return {
+    ...cart,
+    offers: {
+      applied: ev.applied,
+      gifts: ev.gifts,
+      choices: ev.choices,
+      near: ev.near,
+      skipped: ev.skipped,
+      signature: ev.signature,
+    },
   }
 }

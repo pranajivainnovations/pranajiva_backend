@@ -61,7 +61,9 @@ export default async function payReferralCredit({ container }: ScheduledJobArgs)
       if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(orderId)) {
         try {
           const { rows } = await getOrdersDbPool().query(
-            `SELECT subtotal_paise, delivery_paise FROM orders.orders WHERE id = $1::uuid`,
+            `SELECT o.subtotal_paise, o.delivery_paise,
+                    COALESCE((to_jsonb(o)->>'discount_paise')::int, 0) AS discount_paise
+               FROM orders.orders o WHERE o.id = $1::uuid`,
             [orderId]
           )
           if (!rows.length) return null
@@ -69,7 +71,8 @@ export default async function payReferralCredit({ container }: ScheduledJobArgs)
              are the goods. Credit the customer spent is deliberately NOT deducted: the referrer
              earned a commission on an order of that size, and how the customer paid for it is not
              their business. */
-          return Math.max(0, Number(rows[0].subtotal_paise ?? 0))
+          /* Offer discounts are not value the referrer brought in; free gifts are ₹0 lines already. */
+          return Math.max(0, Number(rows[0].subtotal_paise ?? 0) - Number(rows[0].discount_paise ?? 0))
         } catch (error) {
           logger.warn(
             `[wallet] could not read the value of order ${orderId} for a referral payout: ` +

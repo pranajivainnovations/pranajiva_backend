@@ -7,6 +7,9 @@ import {
 } from "../../../../services/baker-portal/ops-service-auth"
 import { queueProductChange } from "../../../../services/seo/indexnow"
 import { afterProductChange, carryForwardRenames } from "../../../../services/pranajiva/ingredient-links"
+import { getOrdersDbPool } from "../../../../services/orders/db"
+import { switchOn } from "../../../../services/offers/store"
+import { audit, requirePermission } from "../../../../services/ops-auth"
 
 /**
  * Catalogue writes for the PranaJiva products screen in OPS.
@@ -623,6 +626,40 @@ async function setStock(
   )
   if (!owner.length) throw new Error("That variant does not exist.")
   await assertOurs(manager, owner[0].product_id)
+
+  /**
+   * Once Stock tracking is on (Phase 1A), physical stock changes only through pranajiva.stock_move, so
+   * every change has a reason, a person and a place in the movement history. Setting a number here is
+   * then an adjustment and needs the stock permission. Off, it is exactly what it was before.
+   */
+  if (await switchOn("stock", getOrdersDbPool())) {
+    const actor = await requirePermission(String(body.actorEmail ?? ""), "stock.adjust")
+    const pool = getOrdersDbPool()
+    const client = await pool.connect()
+    try {
+      await client.query("BEGIN")
+      const cur = await client.query(
+        `SELECT GREATEST(COALESCE(inventory_quantity, 0), 0) AS q FROM product_variant WHERE id = $1 FOR UPDATE`,
+        [variantId]
+      )
+      const delta = stock - Number(cur.rows[0]?.q ?? 0)
+      if (delta !== 0) {
+        await client.query(`SELECT pranajiva.stock_move($1, $2, 'adjustment', 'products_screen', NULL, $3, $4, $5)`, [
+          variantId, delta, `products:${variantId}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
+          "Set on the Products screen", actor,
+        ])
+        await audit(client, actor, "stock.adjust", { kind: "variant", id: variantId }, { delta, setTo: stock, via: "products" })
+      }
+      await client.query(`UPDATE product_variant SET manage_inventory = TRUE WHERE id = $1`, [variantId])
+      await client.query("COMMIT")
+    } catch (e) {
+      await client.query("ROLLBACK").catch(() => {})
+      throw e
+    } finally {
+      client.release()
+    }
+    return { variantId, stock }
+  }
 
   const productVariantService: any = req.scope.resolve("productVariantService")
   await manager.transaction(async (tm) =>
