@@ -1,14 +1,14 @@
 import { getOrdersDbPool } from "./db"
-import { getCart, type Brand, type Cart } from "./cart"
+import { getCart, withOfferTotals, type Brand, type Cart } from "./cart"
 import { createRazorpayOrder, verifyPaid } from "./razorpay"
-import { releaseCartCredit } from "../wallet/cart-credit"
+import { applyCartCredit, releaseCartCredit } from "../wallet/cart-credit"
 import { getEffectiveConfig } from "../wallet/reward-config"
 import { notifyOrderStatusDetached } from "./notify"
 import { onOrderCancelledDetached, onOrderPaidDetached } from "./growth"
 import { recordOrderAttribution } from "./attribution"
 import { recordRazorpayCollection } from "./payments"
 import { confirmRedemptions, offersForCart, reserveRedemptions } from "../offers/store"
-import type { Evaluation } from "../offers/evaluate"
+import { allocate, type Evaluation } from "../offers/evaluate"
 
 /**
  * Orders.
@@ -38,6 +38,8 @@ export interface PlacedOrder {
   displayId: number
   payablePaise: number
   subtotalPaise: number
+  discountPaise?: number
+  deliveryPaise?: number
   creditAppliedPaise: number
   razorpayOrderId: string | null
   paymentStatus: string
@@ -82,7 +84,7 @@ export async function placeOrder(input: {
   offerSignature?: string | null
 }): Promise<{ order: PlacedOrder; cart: Cart }> {
   const paymentMethod: PaymentMethod = input.paymentMethod === "cod" ? "cod" : "razorpay"
-  const cart = await getCart(input.cartId)
+  let cart = await getCart(input.cartId)
 
   if (!cart) throw new OrderError("no_cart", "Your cart has expired. Please start again.")
   if (cart.status !== "active") {
@@ -132,10 +134,21 @@ export async function placeOrder(input: {
     phone,
     paymentMethod,
     items: cart.items,
+    deliveryPaise: cart.deliveryPaise,
     now,
   })
   if (typeof input.offerSignature === "string" && input.offerSignature !== offers.signature) {
     throw offersChanged()
+  }
+
+  /* The money from offers — line discounts, order discount, waived delivery — from the same
+     evaluation the redemptions are written from, so the order and its offers always agree. */
+  if (offers.discountPaise > 0 || offers.deliveryWaivedPaise > 0) {
+    cart = withOfferTotals(cart, offers)
+    await fitCredit(cart)
+    if (cart.payablePaise <= 0) {
+      throw new OrderError("nothing_to_pay", "This order is fully covered by your credit. Please contact us to place it.")
+    }
   }
 
   const pool = getOrdersDbPool()
@@ -159,10 +172,11 @@ export async function placeOrder(input: {
     const { rows: created } = await client.query(
       `INSERT INTO orders.orders
          (cart_id, customer_id, brand, subtotal_paise, delivery_paise,
-          credit_applied_paise, payable_paise, address, payment_method)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-       RETURNING id, display_id, subtotal_paise, credit_applied_paise, payable_paise,
-                 razorpay_order_id, payment_status, status, payment_method`,
+          credit_applied_paise, payable_paise, address, payment_method,
+          discount_paise, delivery_waived_paise)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+       RETURNING id, display_id, subtotal_paise, discount_paise, delivery_paise, credit_applied_paise,
+                 payable_paise, razorpay_order_id, payment_status, status, payment_method`,
       [
         input.cartId,
         input.customerId,
@@ -173,20 +187,28 @@ export async function placeOrder(input: {
         cart.payablePaise,
         JSON.stringify(input.address),
         paymentMethod,
+        cart.discountPaise,
+        cart.deliveryWaivedPaise ?? 0,
       ]
     )
     order = shape(created[0])
 
     /* A copy, not a view. What was ordered and what it cost must survive the catalogue and the
-       pricing rules moving on — see the note on freezing in the cart service. */
-    for (const item of cart.items) {
+       pricing rules moving on — see the note on freezing in the cart service.
+       Each line also keeps its offer discount and its share of the wallet credit (split in
+       proportion to what the line costs after its discount, in whole paise, adding up exactly), so a
+       refund can return money and credit in the proportions they were paid. */
+    const nets = cart.items.map((i) => i.linePaise - (i.discountPaise ?? 0))
+    const creditShares = allocate(cart.creditAppliedPaise, nets)
+    for (const [n, item] of cart.items.entries()) {
       await client.query(
         `INSERT INTO orders.order_items
-           (order_id, kind, ref_id, title, qty, unit_price_paise, spec, price_evaluation_id)
+           (order_id, kind, ref_id, title, qty, unit_price_paise, spec, price_evaluation_id,
+            discount_paise, credit_paise)
          SELECT $1, ci.kind, ci.ref_id, $3, ci.qty, ci.unit_price_paise, ci.spec,
-                ci.price_evaluation_id
+                ci.price_evaluation_id, $4, $5
            FROM orders.cart_items ci WHERE ci.id = $2`,
-        [order.id, item.id, item.title]
+        [order.id, item.id, item.title, item.discountPaise ?? 0, creditShares[n]]
       )
     }
 
@@ -299,6 +321,36 @@ function offersChanged(): OrderError {
   return new OrderError(
     "offers_changed",
     "The offers on your cart have changed. Please check your cart and place the order again.",
+    409
+  )
+}
+
+/**
+ * Wallet credit must still fit once offers are applied: never more than the goods after discounts,
+ * and never more than the brand's cap of what is paid. Credit applied before a discount appeared can
+ * be too much; it is then put back, re-applied at what fits, and the customer is shown the revised
+ * total before paying. Never silently changes what they pay.
+ */
+async function fitCredit(cart: Cart): Promise<void> {
+  if (cart.creditAppliedPaise <= 0 || !cart.customerId) return
+  const economics = await getEffectiveConfig(cart.brand, cart.pincode, "economics")
+  const capBps = Number(economics?.params.promo_redemption_cap_bps ?? 10000)
+  const payableBeforeCredit = cart.subtotalPaise + cart.deliveryPaise - cart.discountPaise
+  const redeemable = cart.subtotalPaise - cart.discountPaise
+  const ceiling = Math.max(0, Math.min(redeemable, Math.floor((payableBeforeCredit * capBps) / 10000)))
+  if (cart.creditAppliedPaise <= ceiling) return
+  await releaseCartCredit({ cartId: cart.id, reason: "Credit re-fitted after an offer discount" })
+  await applyCartCredit({
+    customerId: cart.customerId,
+    cartId: cart.id,
+    brand: cart.brand,
+    pincode: cart.pincode,
+    payablePaise: payableBeforeCredit,
+    redeemablePaise: redeemable,
+  })
+  throw new OrderError(
+    "credit_changed",
+    "Your offer lowered the order total, so the credit used has been adjusted. Please check your total and place the order again.",
     409
   )
 }
@@ -550,6 +602,8 @@ function shape(r: any): PlacedOrder {
     id: r.id,
     displayId: r.display_id,
     subtotalPaise: r.subtotal_paise,
+    discountPaise: r.discount_paise ?? 0,
+    deliveryPaise: r.delivery_paise ?? undefined,
     creditAppliedPaise: r.credit_applied_paise,
     payablePaise: r.payable_paise,
     razorpayOrderId: r.razorpay_order_id,

@@ -1,7 +1,7 @@
 import type { MedusaRequest, MedusaResponse } from "@medusajs/medusa"
 
 import { recordChoicesQuietly } from "../../../../services/customers/consent"
-import { attachOffers, claimCart, getCart } from "../../../../services/orders/cart"
+import { attachCreditQuote, attachOffers, claimCart, getCart } from "../../../../services/orders/cart"
 import { OrderError, placeOrder } from "../../../../services/orders/order"
 import { isConfigured } from "../../../../services/orders/razorpay"
 
@@ -124,10 +124,10 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
     })
   } catch (error) {
     if (error instanceof OrderError) {
-      if (error.code === "offers_changed") {
+      if (error.code === "offers_changed" || error.code === "credit_changed") {
         /* The cart as it is now, so the page can show what changed before the customer pays. */
         const fresh = await getCart(String(body.cart_id)).catch(() => null)
-        const cart = fresh ? await attachOffers(fresh, { phone: String((address as any).phone ?? "") }) : null
+        const cart = fresh ? await attachCreditQuote(await attachOffers(fresh, { phone: String((address as any).phone ?? "") })) : null
         res.status(409).json({ error: error.message, code: error.code, cart })
         return
       }

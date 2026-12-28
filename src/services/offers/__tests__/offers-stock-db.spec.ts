@@ -31,6 +31,7 @@ jest.mock("../../wallet/cart-credit", () => ({
   getCartCredit: jest.fn(async () => null),
   quoteCartCredit: jest.fn(async () => ({ balancePaise: 0, applicablePaise: 0, appliedPaise: 0, limitedBy: "nothing_to_apply", capBps: 0 })),
   releaseCartCredit: jest.fn(async () => undefined),
+  applyCartCredit: jest.fn(async () => ({ applied: true, entryId: "e1", amountPaise: 0 })),
 }))
 /* PranaJiva offers cash on delivery; nothing else from the config matters here (delivery stays free). */
 jest.mock("../../wallet/reward-config", () => ({ getEffectiveConfig: jest.fn(async () => ({ params: { cod_enabled: true } })) }))
@@ -40,12 +41,15 @@ import { CreateOrdersSchema1727000000000 } from "../../../migrations/17270000000
 import { OrderAttention1732400000000 } from "../../../migrations/1732400000000-OrderAttention"
 import { ProductionPlanning1733800000000 } from "../../../migrations/1733800000000-ProductionPlanning"
 import { OffersAndStock1733900000000 } from "../../../migrations/1733900000000-OffersAndStock"
+import { OffersPhase21734000000000 } from "../../../migrations/1734000000000-OffersPhase2"
+import { applyCartCredit, getCartCredit, releaseCartCredit } from "../../wallet/cart-credit"
+import { getEffectiveConfig } from "../../wallet/reward-config"
 import { PRANAJIVA_HOMEPAGE_HAMPERS_SQL } from "../../pranajiva/homepage-migration-sql"
 import { getOrdersDbPool } from "../../orders/db"
 import { addItem, attachOffers, CartError, getCart } from "../../orders/cart"
 import { markOrderPaid, OrderError, placeOrder } from "../../orders/order"
 import { moveOrderStatus } from "../../orders/ops"
-import { createDraft, marginCheck, publish, report, saveDraft, setStatus, simulate } from "../admin"
+import { createDraft, getOfferSettings, marginCheck, publish, report, saveDraft, saveOfferSettings, setStatus, simulate } from "../admin"
 import { loadUsage, offersForCart, publicOfferByRef, publicOffers, releaseRedemptions } from "../store"
 import { grantPermission, requirePermission, revokePermission } from "../../ops-auth"
 import { adjustStock, recordCounts, recordDispatch, recordReturn, savePackaging, saveVariantControls, setSwitch } from "../../stock"
@@ -146,6 +150,7 @@ dbDescribe("offers and stock (throwaway Postgres)", () => {
     await q(`INSERT INTO orders.order_items (order_id, kind, ref_id, title, qty, unit_price_paise) VALUES ($1, 'catalogue', 'v_ub100', 'Ubtan', 1, 29900)`, [legacyOrderId])
 
     await new OffersAndStock1733900000000().up(runner)
+    await new OffersPhase21734000000000().up(runner)
     await q(`UPDATE orders.attention_settings SET payment_pending_minutes = 30 WHERE brand = 'pranajiva'`)
   })
 
@@ -558,6 +563,223 @@ dbDescribe("offers and stock (throwaway Postgres)", () => {
     const [r] = await q(`INSERT INTO orders.carts (brand, status) VALUES ('crossfriend', 'active') RETURNING id`)
     const ev = await offersForCart({ cartId: r.id, brand: "crossfriend", customerId: null, items: [{ id: "x", kind: "catalogue", refId: "v_ub100", qty: 1, unitPricePaise: 29900 }] })
     expect(ev.applied).toEqual([])
+  })
+
+  /* ── Phase 2: money off, budgets, wallet split, free delivery (development, 28 Dec 2026) ──────── */
+
+  describe("Phase 2", () => {
+    const credit = new Map<string, number>()
+    let pctId = ""
+    let ubtanRulesBefore: unknown = null
+
+    const oilCart = async (qty: number, customerId: string | null = null) => {
+      const cartId = await newCart(customerId)
+      await addItem({ cartId, kind: "catalogue", refId: "v_oil", qty })
+      return cartId
+    }
+    const lines = async (orderId: string) =>
+      q(`SELECT qty, unit_price_paise, discount_paise, credit_paise, is_complimentary FROM orders.order_items WHERE order_id = $1 ORDER BY unit_price_paise DESC, id`, [orderId])
+    const orderRow = async (orderId: string) =>
+      (await q(`SELECT subtotal_paise, discount_paise, delivery_paise, delivery_waived_paise, credit_applied_paise, payable_paise FROM orders.orders WHERE id = $1`, [orderId]))[0]
+
+    beforeAll(async () => {
+      ;(getCartCredit as jest.Mock).mockImplementation(async (cartId: string) => (credit.has(cartId) ? { amountPaise: credit.get(cartId) } : null))
+      await q(`INSERT INTO product (id, handle, title, status, collection_id, metadata) VALUES ('p_oil', 'tila-oil', 'Tila Oil', 'published', 'col_pj', '{}')`)
+      for (const [vid, title, price] of [["v_oil", "100 mL", 40000], ["v_oil2", "200 mL", 70000]] as const) {
+        await q(`INSERT INTO product_variant (id, product_id, title) VALUES ($1, 'p_oil', $2)`, [vid, title])
+        await q(`INSERT INTO money_amount VALUES ($1, 'inr', $2, NULL, NULL, NULL)`, [`m_${vid}`, price])
+        await q(`INSERT INTO product_variant_money_amount VALUES ($1, $2, $3, NULL)`, [`x_${vid}`, `m_${vid}`, vid])
+      }
+      ubtanRulesBefore = (await q(`SELECT draft_rules, live_version_id FROM offers.campaigns WHERE id = $1`, [campaignId]))[0]
+      await setSwitch({ actorEmail: OWNER, key: "offers", enabled: true })
+      /* The Ubtan offer is not combinable; pause it so these tests see only their own campaigns. */
+      await setStatus({ actorEmail: OWNER, id: campaignId, to: "paused" })
+    })
+
+    afterAll(async () => {
+      ;(getCartCredit as jest.Mock).mockImplementation(async () => null)
+    })
+
+    it("the migration is additive: old orders carry nothing new, the warning level starts at 30%", async () => {
+      expect(await orderRow(legacyOrderId)).toEqual(expect.objectContaining({ discount_paise: 0, delivery_waived_paise: 0 }))
+      expect((await lines(legacyOrderId))[0]).toEqual(expect.objectContaining({ discount_paise: 0, credit_paise: 0 }))
+      expect(await getOfferSettings()).toEqual({ highDiscountWarnBps: 3000 })
+      expect((await q(`SELECT seo_indexable, discount_budget_paise FROM offers.campaigns WHERE id = $1`, [campaignId]))[0]).toEqual({ seo_indexable: false, discount_budget_paise: null })
+    })
+
+    it("a high discount is a warning to confirm, never a block; the level is configurable", async () => {
+      const { id } = await createDraft({
+        actorEmail: STAFF,
+        ref: "oil-forty",
+        settings: { name: "Oil 40%", estShippingPaise: 8000 },
+        rules: { conditions: [{ type: "product_in_cart", productHandles: ["tila-oil"], minQty: 1 }], reward: { type: "money_off", kind: "percent", percentBps: 4000, scope: "qualifying", per: "order", maxPerOrder: null, capPaise: null } },
+      })
+      const m = await marginCheck((await q(`SELECT draft_rules FROM offers.campaigns WHERE id = $1`, [id]))[0].draft_rules, 8000)
+      expect(m.highDiscount).toBe(true)
+      expect(m.discountPaise).toBe(16000)
+      expect(m.messages[0]).toMatch(/40\.0% off .* 30% warning level/)
+      await expect(publish({ actorEmail: OWNER, id })).rejects.toMatchObject({ code: "high_discount" })
+      await expect(saveOfferSettings({ actorEmail: GONE, highDiscountWarnBps: 5000 })).rejects.toThrow()
+      await saveOfferSettings({ actorEmail: OWNER, highDiscountWarnBps: 5000 })
+      const draft = (await q(`SELECT draft_rules FROM offers.campaigns WHERE id = $1`, [id]))[0].draft_rules
+      expect((await marginCheck(draft, 8000)).highDiscount).toBe(false)
+      await saveOfferSettings({ actorEmail: OWNER, highDiscountWarnBps: 3000 })
+      const ok = await publish({ actorEmail: OWNER, id, acknowledgeHighDiscount: true })
+      expect(ok.version).toBe(1)
+      await setStatus({ actorEmail: OWNER, id, to: "ended" })
+    })
+
+    it("10% off oils: the cart shows the discount per line, and public wording stays conditional", async () => {
+      const { id } = await createDraft({
+        actorEmail: STAFF,
+        ref: "oil-ten",
+        settings: { name: "Oil 10%", title: "10% off Tila Oil", estShippingPaise: 8000, discountBudgetPaise: 16000, seoIndexable: true },
+        rules: { conditions: [{ type: "product_in_cart", productHandles: ["tila-oil"], minQty: 2 }], reward: { type: "money_off", kind: "percent", percentBps: 1000, scope: "qualifying", per: "order", maxPerOrder: null, capPaise: null } },
+      })
+      pctId = id
+      await publish({ actorEmail: OWNER, id })
+
+      const cartId = await oilCart(2)
+      await addItem({ cartId, kind: "catalogue", refId: "v_ub100" })
+      const shown = await attachOffers((await getCart(cartId))!)
+      expect(shown.discountPaise).toBe(8000)
+      expect(shown.payablePaise).toBe(80000 + 29900 - 8000)
+      expect(shown.items.find((i) => i.refId === "v_oil")!.discountPaise).toBe(8000)
+      expect(shown.items.find((i) => i.refId === "v_ub100")!.discountPaise).toBe(0)
+
+      const pub = (await publicOffers()).find((o) => o.ref === "oil-ten")!
+      expect(pub).toEqual(expect.objectContaining({ indexable: true, qualifyingHandles: ["tila-oil"] }))
+      expect(pub.reward).toEqual(expect.objectContaining({ type: "money_off", summary: "10% off" }))
+    })
+
+    it("placement records the discount on the order and each line, and splits wallet credit exactly", async () => {
+      const cartId = await oilCart(2, "cus_p2a")
+      await addItem({ cartId, kind: "catalogue", refId: "v_ub100" })
+      credit.set(cartId, 10001)
+      const order = await place(cartId, "cus_p2a", await shownSignature(cartId, "9100000001"), "cod", "9100000001")
+      const o = await orderRow(order.id)
+      expect(o).toEqual({ subtotal_paise: 109900, discount_paise: 8000, delivery_paise: 0, delivery_waived_paise: 0, credit_applied_paise: 10001, payable_paise: 109900 - 8000 - 10001 })
+      const ls = await lines(order.id)
+      expect(ls.reduce((s: number, l: any) => s + l.discount_paise, 0)).toBe(8000)
+      expect(ls.reduce((s: number, l: any) => s + l.credit_paise, 0)).toBe(10001)
+      /* Refund split: money + wallet per line add back to exactly what was paid. */
+      const money = ls.reduce((s: number, l: any) => s + l.qty * l.unit_price_paise - l.discount_paise - l.credit_paise, 0)
+      expect(money + o.delivery_paise).toBe(o.payable_paise)
+      for (const l of ls) expect(l.discount_paise + l.credit_paise).toBeLessThanOrEqual(l.qty * l.unit_price_paise)
+      const [r] = await q(`SELECT discount_paise, status, snapshot FROM offers.redemptions WHERE order_id = $1`, [order.id])
+      expect(r.discount_paise).toBe(8000)
+      expect(r.status).toBe("confirmed")
+      expect(r.snapshot.lineDiscounts).toHaveLength(1)
+    })
+
+    it("credit that no longer fits after a discount is re-fitted and the customer is told before paying", async () => {
+      const cartId = await oilCart(2, "cus_p2b")
+      credit.set(cartId, 75000) // goods ₹800, after 10% off only ₹720 can be covered
+      ;(applyCartCredit as jest.Mock).mockClear()
+      ;(releaseCartCredit as jest.Mock).mockClear()
+      await expect(place(cartId, "cus_p2b", null, "cod", "9100000002")).rejects.toMatchObject({ code: "credit_changed", status: 409 })
+      expect(releaseCartCredit).toHaveBeenCalledWith(expect.objectContaining({ cartId }))
+      expect(applyCartCredit).toHaveBeenCalledWith(expect.objectContaining({ cartId, payablePaise: 72000, redeemablePaise: 72000 }))
+      expect((await q(`SELECT status FROM orders.carts WHERE id = $1`, [cartId]))[0].status).toBe("active")
+      expect(await q(`SELECT 1 FROM orders.orders WHERE cart_id = $1`, [cartId])).toEqual([])
+      credit.delete(cartId)
+    })
+
+    it("budget: held and confirmed money count; a race for the last of it never overspends", async () => {
+      const settings = (budget: number) => ({ name: "Oil 10%", title: "10% off Tila Oil", estShippingPaise: 8000, discountBudgetPaise: budget, seoIndexable: true })
+      const rules = (await q(`SELECT draft_rules FROM offers.campaigns WHERE id = $1`, [pctId]))[0].draft_rules
+      /* ₹150 budget, ₹80 used by the order above: one more ₹80 discount would overspend. */
+      await saveDraft({ actorEmail: OWNER, id: pctId, settings: settings(15000), rules })
+      const a = await oilCart(2, "cus_p2c")
+      const shown = await attachOffers((await getCart(a))!)
+      expect(shown.discountPaise).toBe(0)
+      expect(shown.offers!.skipped[0].reason).toBe("This offer has run out.")
+
+      /* ₹160 budget, ₹80 used: room for exactly one more ₹80, though two carts are both shown it. */
+      await saveDraft({ actorEmail: OWNER, id: pctId, settings: settings(16000), rules })
+      const b = await oilCart(2, "cus_p2d")
+      const c2 = await oilCart(2, "cus_p2e")
+      const [sb, sc] = [await shownSignature(b, "9100000004"), await shownSignature(c2, "9100000005")]
+      expect(sb).toContain(":8000")
+      expect(sc).toContain(":8000")
+      const results = await Promise.allSettled([place(b, "cus_p2d", sb, "razorpay", "9100000004"), place(c2, "cus_p2e", sc, "razorpay", "9100000005")])
+      const won = results.filter((r) => r.status === "fulfilled")
+      const lost = results.filter((r) => r.status === "rejected") as PromiseRejectedResult[]
+      expect(won).toHaveLength(1)
+      expect(lost).toHaveLength(1)
+      expect(lost[0].reason).toMatchObject({ code: "offers_changed" })
+      const used = (await loadUsage(getOrdersDbPool() as any, [pctId], { customerId: null, phone: null })).get(pctId)!
+      expect(used.discountPaise).toBe(16000)
+      /* The purchase still completes, without the offer, once the customer sees the new total. */
+      const loser = results[0].status === "rejected" ? b : c2
+      const order = await place(loser, loser === b ? "cus_p2d" : "cus_p2e", null, "cod", loser === b ? "9100000004" : "9100000005")
+      expect((await orderRow(order.id)).discount_paise).toBe(0)
+    })
+
+    it("a cancelled order gives its discount back to the budget", async () => {
+      const before = (await loadUsage(getOrdersDbPool() as any, [pctId], { customerId: null, phone: null })).get(pctId)!.discountPaise!
+      const [r] = await q(`SELECT order_id::text FROM offers.redemptions WHERE campaign_id = $1 AND status <> 'released' ORDER BY created_at LIMIT 1`, [pctId])
+      await releaseRedemptions(r.order_id, "test cancel")
+      const after = (await loadUsage(getOrdersDbPool() as any, [pctId], { customerId: null, phone: null })).get(pctId)!.discountPaise!
+      expect(after).toBe(before - 8000)
+    })
+
+    it("free delivery waives a delivery charge and records what was waived; nothing changes while delivery is free", async () => {
+      const fulfilment = { params: { cod_enabled: true, delivery_flat_paise: 5000, delivery_free_above_paise: 0 } }
+      ;(getEffectiveConfig as jest.Mock).mockImplementation(async (_b: string, _p: string | null, kind: string) => (kind === "fulfilment" ? fulfilment : { params: { cod_enabled: true } }))
+      try {
+        const { id } = await createDraft({
+          actorEmail: STAFF,
+          ref: "free-delivery-500",
+          settings: { name: "Free delivery over ₹500", estShippingPaise: 8000, combinable: true, priority: 50 },
+          rules: { conditions: [{ type: "cart_value", minPaise: 50000 }], reward: { type: "free_delivery" } },
+        })
+        await publish({ actorEmail: OWNER, id })
+        const cartId = await newCart("cus_p2f")
+        await addItem({ cartId, kind: "catalogue", refId: "v_oil2" })
+        const shown = await attachOffers((await getCart(cartId))!)
+        expect(shown.deliveryPaise).toBe(0)
+        expect(shown.deliveryWaivedPaise).toBe(5000)
+        expect(shown.payablePaise).toBe(70000)
+        const order = await place(cartId, "cus_p2f", shown.offers!.signature, "cod", "9100000006")
+        expect(await orderRow(order.id)).toEqual(expect.objectContaining({ delivery_paise: 0, delivery_waived_paise: 5000, payable_paise: 70000 }))
+        expect((await q(`SELECT delivery_waived_paise FROM offers.redemptions WHERE order_id = $1`, [order.id]))[0].delivery_waived_paise).toBe(5000)
+        const sim = await simulate({ id, items: [{ variantId: "v_oil2", qty: 1 }] })
+        expect(sim.totals).toEqual(expect.objectContaining({ deliveryPaise: 0, deliveryWaivedPaise: 5000, payablePaise: 70000 }))
+        await setStatus({ actorEmail: OWNER, id, to: "ended" })
+      } finally {
+        ;(getEffectiveConfig as jest.Mock).mockImplementation(async () => ({ params: { cod_enabled: true } }))
+      }
+      /* Delivery free again (today's setting): a free-delivery offer gives nothing and counts nothing. */
+      const cartId = await newCart()
+      await addItem({ cartId, kind: "catalogue", refId: "v_oil2" })
+      expect((await getCart(cartId))!.deliveryPaise).toBe(0)
+    })
+
+    it("report shows money given, held and the budget left", async () => {
+      const r = await report(pctId)
+      expect(r.discountBudgetPaise).toBe(16000)
+      expect(r.discountGivenPaise + r.discountReservedPaise).toBe(8000) // one confirmed was cancelled, one held
+      expect(r.discountBudgetRemainingPaise).toBe(8000)
+    })
+
+    it("history is immutable: re-publishing new rules never rewrites a placed order", async () => {
+      const [first] = await q(`SELECT order_id::text, snapshot FROM offers.redemptions WHERE campaign_id = $1 ORDER BY created_at LIMIT 1`, [pctId])
+      const before = await lines(first.order_id)
+      const rules = (await q(`SELECT draft_rules FROM offers.campaigns WHERE id = $1`, [pctId]))[0].draft_rules
+      await saveDraft({ actorEmail: OWNER, id: pctId, settings: { name: "Oil 10%", estShippingPaise: 8000, discountBudgetPaise: 24000 }, rules: { ...rules, reward: { ...rules.reward, percentBps: 2000 } } })
+      await publish({ actorEmail: OWNER, id: pctId })
+      expect(await lines(first.order_id)).toEqual(before)
+      const [again] = await q(`SELECT snapshot FROM offers.redemptions WHERE order_id = $1::uuid AND campaign_id = $2`, [first.order_id, pctId])
+      expect(again.snapshot).toEqual(first.snapshot)
+      await setStatus({ actorEmail: OWNER, id: pctId, to: "ended" })
+    })
+
+    it("the Ubtan draft settings and rules are untouched by Phase 2", async () => {
+      expect((await q(`SELECT draft_rules, live_version_id FROM offers.campaigns WHERE id = $1`, [campaignId]))[0]).toEqual(ubtanRulesBefore)
+      await setStatus({ actorEmail: OWNER, id: campaignId, to: "live" })
+      await setSwitch({ actorEmail: OWNER, key: "offers", enabled: false })
+    })
   })
 
   it("down() refuses now that offers and stock have been used", async () => {

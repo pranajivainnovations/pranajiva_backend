@@ -1,4 +1,14 @@
-import type { Condition, OfferRules, ProductInCartCondition } from "./catalogue"
+import type {
+  BundleCondition,
+  Condition,
+  FreeItemsReward,
+  Matching,
+  MoneyOffReward,
+  ProductGroup,
+  OfferRules,
+  SetPriceReward,
+  TieredReward,
+} from "./catalogue"
 
 /**
  * The offers engine: one pure function that every surface asks — the cart, order placement, the OPS
@@ -10,9 +20,21 @@ import type { Condition, OfferRules, ProductInCartCondition } from "./catalogue"
  * limits decide; a shortage becomes production demand in OPS.
  *
  * ── Order of operations ────────────────────────────────────────────────────────────────────────
- * Merchandise subtotal from frozen line prices → (Phase 2: item and cart discounts) → gifts, judged
- * on the merchandise value after discounts and never counting towards any threshold themselves →
- * delivery → wallet credit → payable. Phase 1 has gifts only, so discountPaise is always 0.
+ * Goods subtotal from frozen line prices → offers in order, each judged on the goods value left after
+ * the item discounts of offers applied before it (never on its own reward, never counting gifts) →
+ * delivery (an offer may waive it) → wallet credit (on goods after discounts) → payable.
+ *
+ * ── Money (Phase 2, owner decisions 28 Dec 2026) ───────────────────────────────────────────────
+ * Integer paise throughout. A percentage is rounded down to the paisa unless the campaign says to
+ * round to a whole rupee. Every discount is split across the lines it came from by the largest-
+ * remainder method, so the line discounts always add up exactly to the order discount, and no line
+ * ever goes below zero. At least ₹1 of goods is always left to pay.
+ *
+ * ── Which offers apply ─────────────────────────────────────────────────────────────────────────
+ * Priority first (lower number first). Among offers of the same priority, the one worth more to the
+ * customer on this cart goes first, then the reference. The first eligible offer always applies; a
+ * later one applies only if it and everything already applied are combinable. So by default there is
+ * one money-off per order, and offers combine only when each one is set to combine.
  */
 
 export interface CampaignForEval {
@@ -32,6 +54,8 @@ export interface CampaignForEval {
   totalLimit: number | null
   perCustomerLimit: number | null
   giftAllocation: number | null
+  /** Most money this campaign may take off across all orders; null = no budget. */
+  discountBudgetPaise?: number | null
   versionId: string
   version: number
   rules: OfferRules
@@ -60,6 +84,8 @@ export interface Usage {
   /** Active redemptions (confirmed, or held and not expired). */
   redemptions: number
   giftUnits: number
+  /** Money taken off by active redemptions. */
+  discountPaise?: number
   /** This customer's (by customer id or phone) active redemptions; null when unknown. */
   mine: number | null
 }
@@ -72,6 +98,8 @@ export interface EvalContext {
   usage: Map<string, Usage>
   choices: Map<string, string>
   gifts: Map<string, GiftInfo>
+  /** The delivery charge before offers. 0 while delivery is free. */
+  deliveryPaise?: number
 }
 
 export interface GiftLine {
@@ -84,6 +112,11 @@ export interface GiftLine {
   listUnitPaise: number
 }
 
+export interface LineDiscount {
+  lineId: string
+  discountPaise: number
+}
+
 export interface AppliedOffer {
   campaignId: string
   ref: string
@@ -92,10 +125,16 @@ export interface AppliedOffer {
   endsAt: string | null
   versionId: string
   version: number
+  rewardType: OfferRules["reward"]["type"]
   applications: number
   gifts: GiftLine[]
   giftListPaise: number
   discountPaise: number
+  /** How this offer's discount is split across the cart lines; adds up to discountPaise. */
+  lineDiscounts: LineDiscount[]
+  deliveryWaivedPaise: number
+  /** Tiered offers: the tiers given (0-based). */
+  tiers?: number[]
 }
 
 export interface GiftChoice {
@@ -127,6 +166,9 @@ export interface Evaluation {
   near: NearOffer[]
   skipped: SkippedOffer[]
   discountPaise: number
+  /** Every offer's line discounts added together, one entry per discounted line. */
+  lineDiscounts: LineDiscount[]
+  deliveryWaivedPaise: number
   /** What the customer was shown. Placement compares it, so a change is told before payment. */
   signature: string
 }
@@ -138,9 +180,9 @@ export type DisplayStatus = "draft" | "scheduled" | "live" | "paused" | "expired
  * every read, so no timer job is needed and nothing can drift.
  */
 export function displayStatus(
-  c: Pick<CampaignForEval, "status" | "startsAt" | "endsAt" | "totalLimit" | "giftAllocation">,
+  c: Pick<CampaignForEval, "status" | "startsAt" | "endsAt" | "totalLimit" | "giftAllocation"> & { discountBudgetPaise?: number | null },
   now: Date,
-  usage?: Pick<Usage, "redemptions" | "giftUnits">
+  usage?: Pick<Usage, "redemptions" | "giftUnits" | "discountPaise">
 ): DisplayStatus {
   if (c.status !== "live") return c.status
   if (c.startsAt && now < c.startsAt) return "scheduled"
@@ -148,136 +190,483 @@ export function displayStatus(
   if (usage) {
     if (c.totalLimit !== null && usage.redemptions >= c.totalLimit) return "exhausted"
     if (c.giftAllocation !== null && usage.giftUnits >= c.giftAllocation) return "exhausted"
+    if (c.discountBudgetPaise != null && (usage.discountPaise ?? 0) >= c.discountBudgetPaise) return "exhausted"
   }
   return "live"
 }
 
-function matches(cond: ProductInCartCondition, l: CartLineFacts): boolean {
-  if (cond.variantIds?.includes(l.variantId)) return true
-  if (l.productHandle && cond.productHandles?.includes(l.productHandle)) return true
-  if (cond.pillarIds?.length && l.pillarIds.some((p) => cond.pillarIds!.includes(p))) return true
-  if (cond.subgroupIds?.length && l.subgroupIds.some((s) => cond.subgroupIds!.includes(s))) return true
+function inGroup(g: ProductGroup, l: CartLineFacts): boolean {
+  if (g.variantIds?.includes(l.variantId)) return true
+  if (l.productHandle && g.productHandles?.includes(l.productHandle)) return true
+  if (g.pillarIds?.length && l.pillarIds.some((p) => g.pillarIds!.includes(p))) return true
+  if (g.subgroupIds?.length && l.subgroupIds.some((s) => g.subgroupIds!.includes(s))) return true
   return false
 }
 
 const rupees = (p: number) => `₹${(p / 100).toLocaleString("en-IN", { maximumFractionDigits: 2 })}`
 
+/**
+ * Splits `total` across `weights` in proportion, in whole paise, by the largest-remainder method.
+ * The parts add up to exactly `total` (which must not exceed the sum of weights), none exceeds its
+ * weight, and ties go to the earlier entry, so the split is always the same for the same input.
+ */
+export function allocate(total: number, weights: number[]): number[] {
+  const sum = weights.reduce((s, w) => s + w, 0)
+  if (total <= 0 || sum <= 0) return weights.map(() => 0)
+  const t = Math.min(total, sum)
+  const parts = weights.map((w) => Math.floor((t * w) / sum))
+  let left = t - parts.reduce((s, p) => s + p, 0)
+  const order = weights
+    .map((w, i) => ({ i, r: (t * w) % sum }))
+    .filter((x) => weights[x.i] > parts[x.i])
+    .sort((a, b) => b.r - a.r || a.i - b.i)
+  for (const x of order) {
+    if (left <= 0) break
+    parts[x.i] += 1
+    left -= 1
+  }
+  return parts
+}
+
+// ── Units: a line of qty n is n units; its remaining value is shared out in whole paise ──────────
+
+interface Unit {
+  line: number
+  k: number
+  value: number
+}
+
+const unitKey = (u: Unit) => `${u.line}:${u.k}`
+
+function unitsOf(idxs: number[], lines: CartLineFacts[], rem: number[]): Unit[] {
+  const out: Unit[] = []
+  for (const i of idxs) {
+    const q = lines[i].qty
+    const base = Math.floor(rem[i] / q)
+    const extra = rem[i] - base * q
+    for (let k = 0; k < q; k++) out.push({ line: i, k, value: base + (k < extra ? 1 : 0) })
+  }
+  return out
+}
+
+function byMatching(units: Unit[], matching: Matching, lines: CartLineFacts[]): Unit[] {
+  return units
+    .slice()
+    .sort(
+      (a, b) =>
+        (matching === "lower_priced_first" ? a.value - b.value : b.value - a.value) ||
+        lines[a.line].lineId.localeCompare(lines[b.line].lineId) ||
+        a.k - b.k
+    )
+}
+
+function idxsIn(g: ProductGroup, lines: CartLineFacts[]): number[] {
+  return lines.map((l, i) => (inGroup(g, l) ? i : -1)).filter((i) => i >= 0)
+}
+
+/**
+ * Fills bundle sets one at a time. In each set the slot with the fewest spare units is filled first,
+ * each slot takes units in the campaign's matching order, and no unit is used twice — in one set or
+ * across sets. Stops at the first set that cannot be completed.
+ */
+function formBundles(
+  cond: BundleCondition,
+  lines: CartLineFacts[],
+  rem: number[],
+  matching: Matching
+): { sets: Unit[][]; short: { slot: number; missing: number } | null; anyMatch: boolean } {
+  const all = unitsOf(
+    lines.map((_, i) => i).filter((i) => cond.slots.some((s) => inGroup(s, lines[i]))),
+    lines,
+    rem
+  )
+  const used = new Set<string>()
+  const sets: Unit[][] = []
+  let short: { slot: number; missing: number } | null = null
+  while (true) {
+    const avail = cond.slots.map((s) =>
+      byMatching(all.filter((u) => !used.has(unitKey(u)) && inGroup(s, lines[u.line])), matching, lines)
+    )
+    const slotOrder = cond.slots
+      .map((s, i) => ({ i, slack: avail[i].length - s.qty }))
+      .sort((a, b) => a.slack - b.slack || a.i - b.i)
+      .map((x) => x.i)
+    const taken = new Set<string>()
+    const picked: Unit[] = []
+    let failed: { slot: number; missing: number } | null = null
+    for (const si of slotOrder) {
+      const need = cond.slots[si].qty
+      const got = avail[si].filter((u) => !taken.has(unitKey(u))).slice(0, need)
+      if (got.length < need) {
+        failed = { slot: si, missing: need - got.length }
+        break
+      }
+      got.forEach((u) => taken.add(unitKey(u)))
+      picked.push(...got)
+    }
+    if (failed) {
+      if (!sets.length) short = failed
+      break
+    }
+    picked.forEach((u) => used.add(unitKey(u)))
+    sets.push(picked)
+  }
+  return { sets, short, anyMatch: all.length > 0 }
+}
+
+// ── Judging the conditions ──────────────────────────────────────────────────────────────────────
+
 interface Judged {
   ok: boolean
-  applications: number
+  /** Complete sets from "Buys a product" / "Buys a bundle"; Infinity when there is none. */
+  sets: number
+  /** Units that met a product or bundle condition; null when there is none. */
+  qualifying: Unit[] | null
+  /** Bundle sets, when the condition is a bundle. */
+  bundleSets: Unit[][] | null
   near: NearOffer | null
 }
 
-/** Whether the cart meets every condition, and how many times. */
-function judge(c: CampaignForEval, lines: CartLineFacts[], merchPaise: number): Judged {
-  let applications = Infinity
-  let near: NearOffer | null = null
+function judge(c: CampaignForEval, lines: CartLineFacts[], rem: number[]): Judged {
+  const goods = rem.reduce((s, v) => s + v, 0)
+  const matching = c.rules.matching ?? "higher_priced_first"
+  let sets = Infinity
   let ok = true
+  let near: NearOffer | null = null
+  let qualifying: Unit[] | null = null
+  let bundleSets: Unit[][] | null = null
   const base = { campaignId: c.id, ref: c.ref, title: c.title || c.name }
 
   for (const cond of c.rules.conditions as Condition[]) {
     if (cond.type === "product_in_cart") {
-      const units = lines.filter((l) => matches(cond, l)).reduce((n, l) => n + l.qty, 0)
-      const sets = Math.floor(units / cond.minQty)
-      if (sets < 1) {
+      const idxs = idxsIn(cond, lines)
+      const units = idxs.reduce((n, i) => n + lines[i].qty, 0)
+      const s = Math.floor(units / cond.minQty)
+      if (s < 1) {
         ok = false
         if (units > 0) near = { ...base, message: `Add ${cond.minQty - units} more to get this offer.`, gapPaise: null, needQty: cond.minQty - units }
       }
-      applications = Math.min(applications, c.rules.reward.per === "qualifying_unit" ? sets : 1)
+      sets = Math.min(sets, s)
+      qualifying = unitsOf(idxs, lines, rem)
     } else if (cond.type === "cart_value") {
-      if (merchPaise < cond.minPaise) {
+      if (goods < cond.minPaise) {
         ok = false
-        const gap = cond.minPaise - merchPaise
-        if (merchPaise > 0) near = { ...base, message: `Add ${rupees(gap)} more to get this offer.`, gapPaise: gap, needQty: null }
+        const gap = cond.minPaise - goods
+        if (goods > 0) near = { ...base, message: `Add ${rupees(gap)} more to get this offer.`, gapPaise: gap, needQty: null }
       }
-      applications = Math.min(applications, 1)
+    } else if (cond.type === "bundle") {
+      const r = formBundles(cond, lines, rem, matching)
+      if (!r.sets.length) {
+        ok = false
+        if (r.anyMatch && r.short) {
+          const slot = cond.slots[r.short.slot]
+          const what = slot.label ? `${r.short.missing > 1 ? `${r.short.missing} × ` : ""}${slot.label}` : `${r.short.missing} more`
+          near = { ...base, message: `Add ${what} to complete this offer.`, gapPaise: null, needQty: r.short.missing }
+        }
+      }
+      sets = Math.min(sets, r.sets.length)
+      bundleSets = r.sets
+      qualifying = r.sets.flat()
     }
   }
-  if (!Number.isFinite(applications)) applications = 1
-  return { ok: ok && applications >= 1, applications: ok ? applications : 0, near: ok ? null : near }
+  return { ok: ok && sets >= 1, sets, qualifying, bundleSets, near: ok ? null : near }
 }
+
+// ── Rewards ─────────────────────────────────────────────────────────────────────────────────────
+
+interface Outcome {
+  applications: number
+  gifts: GiftLine[]
+  choice: GiftChoice | null
+  /** Discount per line index. */
+  lineDisc: number[]
+  deliveryWaived: number
+  tiers?: number[]
+  /** Set when the offer cannot be given; the reason is shown. */
+  ranOut?: boolean
+}
+
+const cap = (n: number | null | undefined) => (n === null || n === undefined ? Infinity : n)
+
+function giftsOf(
+  c: CampaignForEval,
+  w: FreeItemsReward,
+  applications: number,
+  ctx: EvalContext,
+  giftUnitsLeft: number
+): { gifts: GiftLine[]; choice: GiftChoice | null; applications: number } | null {
+  const title = c.title || c.name
+  const options = w.items.map((i) => ctx.gifts.get(i.variantId)).filter((g): g is GiftInfo => Boolean(g))
+  if (!options.length) return null
+  let items = w.items.filter((i) => ctx.gifts.has(i.variantId))
+  let choice: GiftChoice | null = null
+  if (w.choice === "one") {
+    const pick = ctx.choices.get(c.id)
+    const chosen = items.find((i) => i.variantId === pick) ?? items[0]
+    items = [chosen]
+    choice = { campaignId: c.id, title, chosen: chosen.variantId, options }
+  }
+  // The campaign's gift allocation is a limit, never stock: fewer applications if it is nearly used.
+  const perApplication = items.reduce((n, i) => n + i.qty, 0)
+  const n = Math.min(applications, Math.floor(giftUnitsLeft / Math.max(1, perApplication)))
+  const gifts = items.map((i) => {
+    const g = ctx.gifts.get(i.variantId)!
+    return { campaignId: c.id, variantId: i.variantId, qty: i.qty * n, title: g.title, productHandle: g.productHandle, thumbnail: g.thumbnail, listUnitPaise: g.listUnitPaise }
+  })
+  return { gifts, choice, applications: n }
+}
+
+/** Money off, split across the lines it applies to. Mutates nothing; returns the per-line discount. */
+function moneyOff(w: MoneyOffReward, j: Judged, lines: CartLineFacts[], rem: number[]): number[] {
+  const pool = rem.map(() => 0)
+  if (w.scope === "cart" || !j.qualifying) rem.forEach((v, i) => (pool[i] = v))
+  else for (const u of j.qualifying) pool[u.line] += u.value
+  const base = pool.reduce((s, v) => s + v, 0)
+  if (base <= 0) return pool.map(() => 0)
+
+  let amount: number
+  if (w.kind === "percent") {
+    const exact = base * (w.percentBps ?? 0) // in paise × 10000
+    if (w.rounding === "rupee_down") amount = Math.floor(exact / 1_000_000) * 100
+    else if (w.rounding === "rupee_up") amount = Math.ceil(exact / 1_000_000) * 100
+    else amount = Math.floor(exact / 10_000)
+  } else {
+    const times = w.per === "qualifying_unit" ? Math.min(Number.isFinite(j.sets) ? j.sets : 1, cap(w.maxPerOrder)) : 1
+    amount = (w.amountPaise ?? 0) * times
+  }
+  amount = Math.min(amount, cap(w.capPaise), base)
+  return allocate(amount, pool)
+}
+
+/** A fixed price per complete set; a set that would not be cheaper is left alone. */
+function setPrice(
+  w: SetPriceReward,
+  c: CampaignForEval,
+  j: Judged,
+  lines: CartLineFacts[],
+  rem: number[]
+): { lineDisc: number[]; sets: number } {
+  const matching = c.rules.matching ?? "higher_priced_first"
+  let sets: Unit[][]
+  if (j.bundleSets) sets = j.bundleSets
+  else {
+    const cond = c.rules.conditions.find((x) => x.type === "product_in_cart")
+    if (!cond || cond.type !== "product_in_cart") return { lineDisc: rem.map(() => 0), sets: 0 }
+    const ordered = byMatching(j.qualifying ?? [], matching, lines)
+    sets = []
+    for (let s = 0; s + cond.minQty <= ordered.length; s += cond.minQty) sets.push(ordered.slice(s, s + cond.minQty))
+  }
+  sets = sets.slice(0, Math.min(sets.length, cap(w.maxPerOrder)))
+  const lineDisc = rem.map(() => 0)
+  let given = 0
+  for (const set of sets) {
+    const value = set.reduce((s, u) => s + u.value, 0)
+    const saving = value - w.pricePaise
+    if (saving <= 0) continue
+    const parts = allocate(saving, set.map((u) => u.value))
+    set.forEach((u, i) => (lineDisc[u.line] += parts[i]))
+    given++
+  }
+  return { lineDisc, sets: given }
+}
+
+const sub = (rem: number[], d: number[]) => rem.map((v, i) => v - d[i])
+const add = (a: number[], b: number[]) => a.map((v, i) => v + b[i])
+const total = (d: number[]) => d.reduce((s, v) => s + v, 0)
+
+function tiered(
+  w: TieredReward,
+  c: CampaignForEval,
+  j: Judged,
+  lines: CartLineFacts[],
+  rem: number[],
+  ctx: EvalContext,
+  deliveryLeft: number,
+  giftUnitsLeft: number
+): { outcome: Outcome | null; near: NearOffer | null } {
+  const title = c.title || c.name
+  let measure: number
+  if (w.measure === "cart_value") measure = rem.reduce((s, v) => s + v, 0)
+  else measure = (j.qualifying ?? []).length
+  const reached = w.tiers.map((t, i) => ({ t, i })).filter((x) => x.t.min <= measure)
+  const next = w.tiers.find((t) => t.min > measure)
+  let near: NearOffer | null = null
+  if (next && measure > 0) {
+    const gap = next.min - measure
+    near =
+      w.measure === "cart_value"
+        ? { campaignId: c.id, ref: c.ref, title, message: `Add ${rupees(gap)} more for the next reward.`, gapPaise: gap, needQty: null }
+        : { campaignId: c.id, ref: c.ref, title, message: `Add ${gap} more for the next reward.`, gapPaise: null, needQty: gap }
+  }
+  if (!reached.length) return { outcome: null, near }
+  const chosen = w.mode === "highest" ? [reached[reached.length - 1]] : reached
+
+  let local = rem.slice()
+  let lineDisc = rem.map(() => 0)
+  let deliveryWaived = 0
+  let giftsLeft = giftUnitsLeft
+  const gifts: GiftLine[] = []
+  const given: number[] = []
+  for (const { t, i } of chosen) {
+    const r = t.reward
+    if (r.type === "free_items") {
+      const g = giftsOf(c, r, 1, ctx, giftsLeft)
+      if (!g || g.applications < 1) continue
+      gifts.push(...g.gifts)
+      giftsLeft -= g.gifts.reduce((n, x) => n + x.qty, 0)
+      given.push(i)
+    } else if (r.type === "money_off") {
+      const d = moneyOff(r, { ...j, qualifying: j.qualifying ? unitsOf([...new Set(j.qualifying.map((u) => u.line))], lines, local).filter((u) => j.qualifying!.some((q) => unitKey(q) === unitKey(u))) : null }, lines, local)
+      if (total(d) <= 0) continue
+      lineDisc = add(lineDisc, d)
+      local = sub(local, d)
+      given.push(i)
+    } else if (r.type === "free_delivery") {
+      if (deliveryLeft - deliveryWaived <= 0) continue
+      deliveryWaived = deliveryLeft
+      given.push(i)
+    }
+  }
+  if (!given.length) return { outcome: null, near }
+  return { outcome: { applications: 1, gifts, choice: null, lineDisc, deliveryWaived, tiers: given }, near }
+}
+
+type Run =
+  | { kind: "applied"; outcome: Outcome; near: NearOffer | null }
+  | { kind: "near"; near: NearOffer }
+  | { kind: "skipped"; reason: string }
+  | { kind: "none" }
+
+/** One campaign against the cart as it stands (after earlier offers' discounts). Pure. */
+function runCampaign(
+  c: CampaignForEval,
+  lines: CartLineFacts[],
+  rem: number[],
+  ctx: EvalContext,
+  deliveryLeft: number
+): Run {
+  const title = c.title || c.name
+  const usage = ctx.usage.get(c.id) ?? { redemptions: 0, giftUnits: 0, discountPaise: 0, mine: null }
+  if (displayStatus(c, ctx.now, usage) !== "live") return { kind: "none" }
+  if (!lines.length) return { kind: "none" }
+
+  const j = judge(c, lines, rem)
+  const w = c.rules.reward
+  // Tiers are judged by their own thresholds; the campaign's conditions still have to be met first.
+  if (!j.ok) return j.near ? { kind: "near", near: j.near } : { kind: "none" }
+  if (c.requireSignIn && !ctx.signedIn) {
+    return { kind: "near", near: { campaignId: c.id, ref: c.ref, title, message: "Sign in at checkout to get this offer.", gapPaise: null, needQty: null } }
+  }
+  if (c.prepaidOnly && ctx.paymentMethod === "cod") return { kind: "skipped", reason: "This offer is for prepaid orders only." }
+  if (c.perCustomerLimit !== null && usage.mine !== null && usage.mine >= c.perCustomerLimit) {
+    return { kind: "skipped", reason: "You have already used this offer." }
+  }
+
+  const giftUnitsLeft = c.giftAllocation !== null ? Math.max(0, c.giftAllocation - usage.giftUnits) : Infinity
+  const none = rem.map(() => 0)
+
+  if (w.type === "free_items") {
+    let applications = w.per === "qualifying_unit" ? (Number.isFinite(j.sets) ? j.sets : 1) : 1
+    if (w.maxPerOrder) applications = Math.min(applications, w.maxPerOrder)
+    const g = giftsOf(c, w, applications, ctx, giftUnitsLeft)
+    if (!g) return { kind: "none" }
+    if (g.applications < 1) return { kind: "skipped", reason: "This offer has run out." }
+    return { kind: "applied", outcome: { applications: g.applications, gifts: g.gifts, choice: g.choice, lineDisc: none, deliveryWaived: 0 }, near: null }
+  }
+  if (w.type === "money_off") {
+    const d = moneyOff(w, j, lines, rem)
+    if (total(d) <= 0) return { kind: "none" }
+    const applications = w.kind === "fixed" && w.per === "qualifying_unit" ? Math.min(Number.isFinite(j.sets) ? j.sets : 1, cap(w.maxPerOrder)) : 1
+    return { kind: "applied", outcome: { applications, gifts: [], choice: null, lineDisc: d, deliveryWaived: 0 }, near: null }
+  }
+  if (w.type === "set_price") {
+    const r = setPrice(w, c, j, lines, rem)
+    if (r.sets < 1) return { kind: "none" }
+    return { kind: "applied", outcome: { applications: r.sets, gifts: [], choice: null, lineDisc: r.lineDisc, deliveryWaived: 0 }, near: null }
+  }
+  if (w.type === "free_delivery") {
+    if (deliveryLeft <= 0) return { kind: "none" }
+    return { kind: "applied", outcome: { applications: 1, gifts: [], choice: null, lineDisc: none, deliveryWaived: deliveryLeft }, near: null }
+  }
+  if (w.type === "tiered") {
+    const t = tiered(w, c, j, lines, rem, ctx, deliveryLeft, giftUnitsLeft)
+    if (!t.outcome) return t.near ? { kind: "near", near: t.near } : { kind: "none" }
+    return { kind: "applied", outcome: t.outcome, near: t.near }
+  }
+  return { kind: "none" }
+}
+
+const benefitOf = (o: Outcome) => total(o.lineDisc) + o.gifts.reduce((s, g) => s + g.qty * g.listUnitPaise, 0) + o.deliveryWaived
 
 /**
  * Evaluates the cart against the live campaigns.
  *
- * Priority decides order (lower number first, then reference). The first eligible campaign always
- * applies. A later one applies only if it and everything already applied are combinable; otherwise it
- * is skipped with the reason, so the cart can say why.
+ * Priority decides order (lower number first); among equal priorities the offer worth more to the
+ * customer on this cart goes first, then the reference. The first eligible campaign always applies. A
+ * later one applies only if it and everything already applied are combinable; otherwise it is skipped
+ * with the reason, so the cart can say why.
  */
 export function evaluateOffers(lines: CartLineFacts[], campaigns: CampaignForEval[], ctx: EvalContext): Evaluation {
   const paidLines = lines.filter((l) => l.qty > 0)
-  const merchPaise = paidLines.reduce((s, l) => s + l.qty * l.unitPricePaise, 0)
+  const goods = paidLines.reduce((s, l) => s + l.qty * l.unitPricePaise, 0)
+  const delivery = Math.max(0, ctx.deliveryPaise ?? 0)
+  const fresh = paidLines.map((l) => l.qty * l.unitPricePaise)
+
+  // What each offer is worth on its own, for ordering offers of the same priority.
+  const worth = new Map<string, number>()
+  for (const c of campaigns) {
+    const r = runCampaign(c, paidLines, fresh, ctx, delivery)
+    worth.set(c.id, r.kind === "applied" ? benefitOf(r.outcome) : 0)
+  }
   const ordered = campaigns
     .slice()
-    .sort((a, b) => a.priority - b.priority || a.ref.localeCompare(b.ref))
+    .sort((a, b) => a.priority - b.priority || (worth.get(b.id) ?? 0) - (worth.get(a.id) ?? 0) || a.ref.localeCompare(b.ref))
 
   const applied: AppliedOffer[] = []
   const choices: GiftChoice[] = []
   const near: NearOffer[] = []
   const skipped: SkippedOffer[] = []
+  let rem = fresh.slice()
+  let discountSoFar = 0
+  let deliveryWaived = 0
 
   for (const c of ordered) {
     const title = c.title || c.name
-    const usage = ctx.usage.get(c.id) ?? { redemptions: 0, giftUnits: 0, mine: null }
-    const status = displayStatus(c, ctx.now, usage)
-    if (status !== "live") continue
-    if (!paidLines.length) continue
-
-    const j = judge(c, paidLines, merchPaise)
-    if (!j.ok) {
-      if (j.near) near.push(j.near)
+    const r = runCampaign(c, paidLines, rem, ctx, delivery - deliveryWaived)
+    if (r.kind === "none") continue
+    if (r.kind === "near") {
+      near.push(r.near)
       continue
     }
-    if (c.requireSignIn && !ctx.signedIn) {
-      near.push({ campaignId: c.id, ref: c.ref, title, message: "Sign in at checkout to get this offer.", gapPaise: null, needQty: null })
+    if (r.kind === "skipped") {
+      skipped.push({ campaignId: c.id, title, reason: r.reason })
       continue
     }
-    if (c.prepaidOnly && ctx.paymentMethod === "cod") {
-      skipped.push({ campaignId: c.id, title, reason: "This offer is for prepaid orders only." })
-      continue
-    }
-    if (c.perCustomerLimit !== null && usage.mine !== null && usage.mine >= c.perCustomerLimit) {
-      skipped.push({ campaignId: c.id, title, reason: "You have already used this offer." })
-      continue
-    }
+    const o = r.outcome
+    if (r.near) near.push(r.near)
 
-    let applications = j.applications
-    if (c.rules.reward.maxPerOrder) applications = Math.min(applications, c.rules.reward.maxPerOrder)
+    // At least ₹1 of goods is always left to pay.
+    let lineDisc = o.lineDisc
+    const room = Math.max(0, goods - 100 - discountSoFar)
+    if (total(lineDisc) > room) lineDisc = allocate(room, lineDisc)
+    const discount = total(lineDisc)
+    if (discount <= 0 && !o.gifts.length && o.deliveryWaived <= 0) continue
 
-    const reward = c.rules.reward
-    const options = reward.items.map((i) => ctx.gifts.get(i.variantId)).filter((g): g is GiftInfo => Boolean(g))
-    if (!options.length) continue
-
-    let chosenItems = reward.items.filter((i) => ctx.gifts.has(i.variantId))
-    if (reward.choice === "one") {
-      const pick = ctx.choices.get(c.id)
-      const chosen = chosenItems.find((i) => i.variantId === pick) ?? chosenItems[0]
-      chosenItems = [chosen]
-      choices.push({ campaignId: c.id, title, chosen: chosen.variantId, options })
-    }
-
-    // The campaign's gift allocation is a limit, never stock: fewer applications if it is nearly used.
-    const unitsPerApplication = chosenItems.reduce((n, i) => n + i.qty, 0)
-    if (c.giftAllocation !== null) {
-      const left = Math.max(0, c.giftAllocation - usage.giftUnits)
-      applications = Math.min(applications, Math.floor(left / Math.max(1, unitsPerApplication)))
-    }
-    if (applications < 1) {
+    const usage = ctx.usage.get(c.id)
+    if (c.discountBudgetPaise != null && discount > 0 && (usage?.discountPaise ?? 0) + discount > c.discountBudgetPaise) {
       skipped.push({ campaignId: c.id, title, reason: "This offer has run out." })
-      if (reward.choice === "one") choices.pop()
       continue
     }
 
-    if (applied.length && !(c.combinable && applied.every((a) => ordered.find((o) => o.id === a.campaignId)?.combinable))) {
+    if (applied.length && !(c.combinable && applied.every((a) => ordered.find((x) => x.id === a.campaignId)?.combinable))) {
       skipped.push({ campaignId: c.id, title, reason: `Not combined with ${applied[0].title}.` })
-      if (reward.choice === "one") choices.pop()
       continue
     }
 
-    const gifts: GiftLine[] = chosenItems.map((i) => {
-      const g = ctx.gifts.get(i.variantId)!
-      return { campaignId: c.id, variantId: i.variantId, qty: i.qty * applications, title: g.title, productHandle: g.productHandle, thumbnail: g.thumbnail, listUnitPaise: g.listUnitPaise }
-    })
+    if (o.choice) choices.push(o.choice)
+    rem = sub(rem, lineDisc)
+    discountSoFar += discount
+    deliveryWaived += o.deliveryWaived
     applied.push({
       campaignId: c.id,
       ref: c.ref,
@@ -286,29 +675,41 @@ export function evaluateOffers(lines: CartLineFacts[], campaigns: CampaignForEva
       endsAt: c.endsAt ? c.endsAt.toISOString() : null,
       versionId: c.versionId,
       version: c.version,
-      applications,
-      gifts,
-      giftListPaise: gifts.reduce((s, g) => s + g.qty * g.listUnitPaise, 0),
-      discountPaise: 0,
+      rewardType: c.rules.reward.type,
+      applications: o.applications,
+      gifts: o.gifts,
+      giftListPaise: o.gifts.reduce((s, g) => s + g.qty * g.listUnitPaise, 0),
+      discountPaise: discount,
+      lineDiscounts: lineDisc.map((d, i) => ({ lineId: paidLines[i].lineId, discountPaise: d })).filter((x) => x.discountPaise > 0),
+      deliveryWaivedPaise: o.deliveryWaived,
+      ...(o.tiers ? { tiers: o.tiers } : {}),
     })
   }
 
-  const allGifts = applied.flatMap((a) => a.gifts)
+  const totals = fresh.map((v, i) => v - rem[i])
   return {
     applied,
-    gifts: allGifts,
+    gifts: applied.flatMap((a) => a.gifts),
     choices,
     near,
     skipped,
-    discountPaise: 0,
+    discountPaise: discountSoFar,
+    lineDiscounts: totals.map((d, i) => ({ lineId: paidLines[i].lineId, discountPaise: d })).filter((x) => x.discountPaise > 0),
+    deliveryWaivedPaise: deliveryWaived,
     signature: signatureOf(applied),
   }
 }
 
-/** A stable description of what applies: campaign, version and gift quantities. */
-export function signatureOf(applied: Pick<AppliedOffer, "campaignId" | "versionId" | "gifts" | "discountPaise">[]): string {
+/** A stable description of what applies: campaign, version, gift quantities, discount and delivery. */
+export function signatureOf(
+  applied: (Pick<AppliedOffer, "campaignId" | "versionId" | "gifts" | "discountPaise"> & { deliveryWaivedPaise?: number })[]
+): string {
   return applied
-    .map((a) => `${a.campaignId}@${a.versionId}:${a.gifts.map((g) => `${g.variantId}x${g.qty}`).sort().join(",")}:${a.discountPaise}`)
+    .map(
+      (a) =>
+        `${a.campaignId}@${a.versionId}:${a.gifts.map((g) => `${g.variantId}x${g.qty}`).sort().join(",")}:${a.discountPaise}` +
+        (a.deliveryWaivedPaise ? `:d${a.deliveryWaivedPaise}` : "")
+    )
     .sort()
     .join("|")
 }

@@ -31,7 +31,8 @@ export async function GET(req: MedusaRequest, res: MedusaResponse): Promise<void
   try {
     const { rows } = await getOrdersDbPool().query(
       `SELECT o.id, o.display_id, o.brand, o.payable_paise, o.credit_applied_paise,
-              o.subtotal_paise, o.delivery_paise, o.payment_method, o.address,
+              o.subtotal_paise, o.delivery_paise, o.discount_paise, o.delivery_waived_paise,
+              o.payment_method, o.address,
               o.payment_status, o.status, o.created_at,
               COALESCE((
                 SELECT json_agg(i.title ORDER BY i.id)
@@ -56,6 +57,8 @@ export async function GET(req: MedusaRequest, res: MedusaResponse): Promise<void
         creditAppliedPaise: r.credit_applied_paise,
         subtotalPaise: r.subtotal_paise,
         deliveryPaise: r.delivery_paise,
+        discountPaise: r.discount_paise ?? 0,
+        deliveryWaivedPaise: r.delivery_waived_paise ?? 0,
         paymentMethod: r.payment_method,
         /* A copy on the order, and fixed-size — unlike the items, which stay behind /:id. */
         address: r.address ?? {},

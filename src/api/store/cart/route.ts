@@ -31,7 +31,8 @@ import {
  * that was not found stays not found rather than turning into a quote failure.
  */
 export async function quoted(cart: Cart | null): Promise<Cart | null> {
-  return cart ? attachOffers(await attachCreditQuote(cart)) : null
+  /* Offers first: credit is measured on goods after discounts, so the quote needs them. */
+  return cart ? attachCreditQuote(await attachOffers(cart)) : null
 }
 
 function brandOf(req: MedusaRequest): Brand {

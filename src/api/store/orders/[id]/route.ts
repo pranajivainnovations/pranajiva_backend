@@ -32,6 +32,7 @@ export async function GET(req: MedusaRequest, res: MedusaResponse): Promise<void
 
     const { rows } = await db.query(
       `SELECT id, display_id, brand, subtotal_paise, delivery_paise, credit_applied_paise,
+              discount_paise, delivery_waived_paise,
               payable_paise, payment_status, status, address, created_at
          FROM orders.orders
         WHERE id = $1::uuid AND customer_id = $2`,
@@ -47,7 +48,7 @@ export async function GET(req: MedusaRequest, res: MedusaResponse): Promise<void
     /* Items and history together — the page needs both and neither depends on the other. */
     const [items, events] = await Promise.all([
       db.query(
-        `SELECT id, kind, ref_id, title, qty, unit_price_paise, spec
+        `SELECT id, kind, ref_id, title, qty, unit_price_paise, spec, discount_paise, is_complimentary
            FROM orders.order_items WHERE order_id = $1::uuid`,
         [orderId]
       ),
@@ -65,6 +66,9 @@ export async function GET(req: MedusaRequest, res: MedusaResponse): Promise<void
         brand: order.brand,
         subtotalPaise: order.subtotal_paise,
         deliveryPaise: order.delivery_paise,
+        /* Offer money off and waived delivery, as recorded when the order was placed. */
+        discountPaise: order.discount_paise ?? 0,
+        deliveryWaivedPaise: order.delivery_waived_paise ?? 0,
         creditAppliedPaise: order.credit_applied_paise,
         payablePaise: order.payable_paise,
         paymentStatus: order.payment_status,
@@ -79,6 +83,8 @@ export async function GET(req: MedusaRequest, res: MedusaResponse): Promise<void
           qty: r.qty,
           unitPricePaise: r.unit_price_paise,
           linePaise: r.qty * r.unit_price_paise,
+          discountPaise: r.discount_paise ?? 0,
+          complimentary: r.is_complimentary === true,
           spec: r.spec ?? {},
         })),
         events: events.rows.map((r) => ({ status: r.status, at: r.at, note: r.note })),

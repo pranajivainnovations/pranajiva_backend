@@ -1,6 +1,6 @@
 import { getOrdersDbPool } from "../orders/db"
 import { variantThumbnails } from "../orders/variant-image"
-import type { OfferRules } from "./catalogue"
+import { describeReward, giftVariantIds, type OfferRules } from "./catalogue"
 import {
   evaluateOffers,
   type AppliedOffer,
@@ -62,6 +62,7 @@ function campaignFrom(r: any): CampaignForEval {
     totalLimit: r.total_limit === null ? null : Number(r.total_limit),
     perCustomerLimit: r.per_customer_limit === null ? null : Number(r.per_customer_limit),
     giftAllocation: r.gift_allocation === null ? null : Number(r.gift_allocation),
+    discountBudgetPaise: r.discount_budget_paise == null ? null : Number(r.discount_budget_paise),
     versionId: r.version_id,
     version: Number(r.version),
     rules: r.rules as OfferRules,
@@ -71,11 +72,11 @@ function campaignFrom(r: any): CampaignForEval {
 const CAMPAIGN_COLUMNS = `
   c.id::text, c.ref, c.name, c.title, c.description, c.terms, c.status, c.starts_at, c.ends_at,
   c.priority, c.combinable, c.require_sign_in, c.prepaid_only, c.total_limit, c.per_customer_limit,
-  c.gift_allocation, c.show_home, c.show_listing, c.show_product, c.show_cart, c.show_landing,
+  c.gift_allocation, c.discount_budget_paise, c.seo_indexable, c.show_home, c.show_listing, c.show_product, c.show_cart, c.show_landing,
   v.id::text AS version_id, v.version, v.rules`
 
 /** Live campaigns whose dates include now. Paused, ended and draft never reach the engine. */
-export async function loadLiveCampaigns(db: Q = getOrdersDbPool(), now = new Date()): Promise<(CampaignForEval & { show: Record<string, boolean> })[]> {
+export async function loadLiveCampaigns(db: Q = getOrdersDbPool(), now = new Date()): Promise<(CampaignForEval & { show: Record<string, boolean>; seoIndexable: boolean })[]> {
   const { rows } = await db.query(
     `SELECT ${CAMPAIGN_COLUMNS}
        FROM offers.campaigns c JOIN offers.campaign_versions v ON v.id = c.live_version_id
@@ -85,6 +86,7 @@ export async function loadLiveCampaigns(db: Q = getOrdersDbPool(), now = new Dat
   )
   return rows.map((r) => ({
     ...campaignFrom(r),
+    seoIndexable: r.seo_indexable === true,
     show: { home: r.show_home, listing: r.show_listing, product: r.show_product, cart: r.show_cart, landing: r.show_landing },
   }))
 }
@@ -103,6 +105,7 @@ export async function loadUsage(
     `SELECT r.campaign_id::text AS id,
             count(*) FILTER (WHERE ${ACTIVE})::int AS n,
             COALESCE(sum(r.gift_units) FILTER (WHERE ${ACTIVE}), 0)::int AS units,
+            COALESCE(sum(r.discount_paise) FILTER (WHERE ${ACTIVE}), 0)::bigint AS discount,
             count(*) FILTER (WHERE ${ACTIVE} AND (
               ($3::text IS NOT NULL AND r.customer_id = $3) OR ($4::text IS NOT NULL AND r.phone = $4)
             ))::int AS mine
@@ -112,8 +115,8 @@ export async function loadUsage(
     [campaignIds, now, who.customerId, who.phone]
   )
   const known = Boolean(who.customerId || who.phone)
-  for (const id of campaignIds) out.set(id, { redemptions: 0, giftUnits: 0, mine: known ? 0 : null })
-  for (const r of rows) out.set(r.id, { redemptions: r.n, giftUnits: r.units, mine: known ? r.mine : null })
+  for (const id of campaignIds) out.set(id, { redemptions: 0, giftUnits: 0, discountPaise: 0, mine: known ? 0 : null })
+  for (const r of rows) out.set(r.id, { redemptions: r.n, giftUnits: r.units, discountPaise: Number(r.discount), mine: known ? r.mine : null })
   return out
 }
 
@@ -153,7 +156,7 @@ export async function lineFacts(
 
 /** Title, picture and list price of every possible gift, from the catalogue (never from a browser). */
 export async function giftInfo(db: Q, campaigns: CampaignForEval[]): Promise<Map<string, GiftInfo>> {
-  const ids = Array.from(new Set(campaigns.flatMap((c) => c.rules.reward.items.map((i) => i.variantId))))
+  const ids = Array.from(new Set(campaigns.flatMap((c) => giftVariantIds(c.rules))))
   const out = new Map<string, GiftInfo>()
   if (!ids.length) return out
   const { rows } = await db.query(
@@ -197,10 +200,15 @@ export interface CartOfferInput {
   phone?: string | null
   paymentMethod?: "cod" | "razorpay" | null
   items: { id: string; kind: string; refId: string; qty: number; unitPricePaise: number }[]
+  /** The delivery charge before offers (0 while delivery is free), so a free-delivery offer can waive it. */
+  deliveryPaise?: number
   now?: Date
 }
 
-const EMPTY: Evaluation = { applied: [], gifts: [], choices: [], near: [], skipped: [], discountPaise: 0, signature: "" }
+const EMPTY: Evaluation = {
+  applied: [], gifts: [], choices: [], near: [], skipped: [],
+  discountPaise: 0, lineDiscounts: [], deliveryWaivedPaise: 0, signature: "",
+}
 
 /**
  * Offers for a cart. Off (switch, brand, no campaigns, or a read failure) means none — exactly
@@ -225,6 +233,7 @@ export async function offersForCart(input: CartOfferInput, db: Q = getOrdersDbPo
       usage,
       choices,
       gifts,
+      deliveryPaise: input.deliveryPaise ?? 0,
     })
   } catch (error) {
     console.error(`[offers] evaluation failed for cart ${input.cartId}: ${error instanceof Error ? error.message : String(error)}`)
@@ -262,7 +271,8 @@ export async function setGiftChoice(cartId: string, campaignId: string, variantI
     [campaignId]
   )
   const rules = rows[0]?.rules as OfferRules | undefined
-  if (!rules || rules.reward.choice !== "one" || !rules.reward.items.some((i) => i.variantId === variantId)) {
+  const w = rules?.reward
+  if (!w || w.type !== "free_items" || w.choice !== "one" || !w.items.some((i) => i.variantId === variantId)) {
     throw new OfferError("bad_choice", "That gift is not one of this offer's choices.")
   }
   await db.query(
@@ -315,7 +325,7 @@ export async function reserveRedemptions(
   for (const a of sorted) {
     const { rows } = await client.query(
       `SELECT c.id, c.status, c.live_version_id::text AS version_id, c.starts_at, c.ends_at,
-              c.total_limit, c.per_customer_limit, c.gift_allocation
+              c.total_limit, c.per_customer_limit, c.gift_allocation, c.discount_budget_paise
          FROM offers.campaigns c WHERE c.id = $1::uuid FOR UPDATE`,
       [a.campaignId]
     )
@@ -329,19 +339,21 @@ export async function reserveRedemptions(
     if (c.total_limit !== null && usage.redemptions + 1 > Number(c.total_limit)) return null
     if (c.gift_allocation !== null && usage.giftUnits + units > Number(c.gift_allocation)) return null
     if (c.per_customer_limit !== null && usage.mine !== null && usage.mine + 1 > Number(c.per_customer_limit)) return null
+    // Held and confirmed money both count, so retries, failed payments and races never overspend.
+    if (c.discount_budget_paise !== null && a.discountPaise > 0 && (usage.discountPaise ?? 0) + a.discountPaise > Number(c.discount_budget_paise)) return null
 
     const held = input.paymentMethod === "razorpay"
     const { rows: ins } = await client.query(
       `INSERT INTO offers.redemptions
          (campaign_id, version_id, order_id, customer_id, phone, status, expires_at, applications,
-          gift_units, gift_list_paise, discount_paise, snapshot)
-       VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+          gift_units, gift_list_paise, discount_paise, delivery_waived_paise, snapshot)
+       VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
        RETURNING id::text`,
       [
         a.campaignId, a.versionId, input.orderId, input.customerId, input.phone,
         held ? "held" : "confirmed",
         held ? new Date(input.now.getTime() + hold * 60_000) : null,
-        a.applications, units, a.giftListPaise, a.discountPaise,
+        a.applications, units, a.giftListPaise, a.discountPaise, a.deliveryWaivedPaise ?? 0,
         JSON.stringify(a),
       ]
     )
@@ -375,7 +387,27 @@ export async function releaseRedemptions(orderId: string, reason: string, db: Q 
   }
 }
 
-/** Public, visible offers for the storefront: what is live now, with its products and gifts. */
+/** Every product handle a product group reaches (sizes, products, pillars or sub-groups). */
+async function handlesFor(db: Q, groups: { variantIds?: string[]; productHandles?: string[]; pillarIds?: string[]; subgroupIds?: string[] }[]): Promise<string[]> {
+  if (!groups.length) return []
+  const all = (k: "variantIds" | "productHandles" | "pillarIds" | "subgroupIds") => groups.flatMap((g) => g[k] ?? [])
+  const { rows } = await db.query(
+    `SELECT DISTINCT p.handle FROM product p
+      WHERE p.deleted_at IS NULL AND (
+            p.handle = ANY($1::text[])
+         OR p.id IN (SELECT v.product_id FROM product_variant v WHERE v.id = ANY($2::text[]))
+         OR p.id IN (SELECT pp.product_id FROM pranajiva.product_placements pp
+                      WHERE pp.pillar_id::text = ANY($3::text[]) OR pp.subgroup_id::text = ANY($4::text[])))`,
+    [all("productHandles"), all("variantIds"), all("pillarIds"), all("subgroupIds")]
+  )
+  return rows.map((r) => r.handle).filter(Boolean).sort()
+}
+
+/**
+ * Public, visible offers for the storefront: what is live now, with its products and reward.
+ * Wording is always conditional ("10% off when you buy 2"): an offer never becomes a product's price,
+ * so nothing here feeds structured data or the Merchant feed as a price.
+ */
 export async function publicOffers(db: Q = getOrdersDbPool(), now = new Date()) {
   if (!(await switchOn("offers", db))) return []
   const campaigns = await loadLiveCampaigns(db, now)
@@ -387,23 +419,15 @@ export async function publicOffers(db: Q = getOrdersDbPool(), now = new Date()) 
     const u = usage.get(c.id)!
     if (c.totalLimit !== null && u.redemptions >= c.totalLimit) continue
     if (c.giftAllocation !== null && u.giftUnits >= c.giftAllocation) continue
+    if (c.discountBudgetPaise != null && (u.discountPaise ?? 0) >= c.discountBudgetPaise) continue
     const product = c.rules.conditions.find((x) => x.type === "product_in_cart") as any
     const value = c.rules.conditions.find((x) => x.type === "cart_value") as any
+    const bundle = c.rules.conditions.find((x) => x.type === "bundle") as any
     /* Every product that qualifies, as handles, so a page can say "this product has an offer" without
-       knowing how the condition was written (sizes, products, pillars or sub-groups). */
-    let handles: string[] = []
-    if (product) {
-      const { rows } = await db.query(
-        `SELECT DISTINCT p.handle FROM product p
-          WHERE p.deleted_at IS NULL AND (
-                p.handle = ANY($1::text[])
-             OR p.id IN (SELECT v.product_id FROM product_variant v WHERE v.id = ANY($2::text[]))
-             OR p.id IN (SELECT pp.product_id FROM pranajiva.product_placements pp
-                          WHERE pp.pillar_id::text = ANY($3::text[]) OR pp.subgroup_id::text = ANY($4::text[])))`,
-        [product.productHandles ?? [], product.variantIds ?? [], product.pillarIds ?? [], product.subgroupIds ?? []]
-      )
-      handles = rows.map((r) => r.handle).filter(Boolean)
-    }
+       knowing how the condition was written (sizes, products, pillars, sub-groups or bundle slots). */
+    const handles = await handlesFor(db, product ? [product] : bundle ? bundle.slots : [])
+    const w = c.rules.reward
+    const giftTitle = (id: string) => gifts.get(id)?.title ?? "a gift"
     out.push({
       qualifyingHandles: handles,
       id: c.id,
@@ -414,15 +438,27 @@ export async function publicOffers(db: Q = getOrdersDbPool(), now = new Date()) 
       startsAt: c.startsAt?.toISOString() ?? null,
       endsAt: c.endsAt?.toISOString() ?? null,
       show: c.show,
+      indexable: c.seoIndexable,
       qualifying: product
         ? { variantIds: product.variantIds ?? [], productHandles: product.productHandles ?? [], pillarIds: product.pillarIds ?? [], subgroupIds: product.subgroupIds ?? [], minQty: product.minQty }
         : null,
+      bundle: bundle ? { slots: bundle.slots.map((s: any) => ({ label: s.label ?? null, qty: s.qty })) } : null,
       minSpendPaise: value ? value.minPaise : null,
       reward: {
-        choice: c.rules.reward.choice,
-        per: c.rules.reward.per,
-        items: c.rules.reward.items
-          .map((i) => ({ ...gifts.get(i.variantId), qty: i.qty }))
+        type: w.type,
+        summary: describeReward(c.rules, giftTitle),
+        choice: w.type === "free_items" ? w.choice : "all",
+        per: w.type === "free_items" || w.type === "money_off" ? w.per : "order",
+        items: giftVariantIds(c.rules)
+          .map((id) => {
+            const qty =
+              w.type === "free_items"
+                ? w.items.find((i) => i.variantId === id)?.qty ?? 1
+                : w.type === "tiered"
+                  ? w.tiers.flatMap((t) => (t.reward.type === "free_items" ? t.reward.items : [])).find((i) => i.variantId === id)?.qty ?? 1
+                  : 1
+            return { ...gifts.get(id), qty }
+          })
           .filter((g) => g.variantId),
       },
     })

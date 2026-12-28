@@ -43,6 +43,8 @@ export interface CartItem {
   qty: number
   unitPricePaise: number
   linePaise: number
+  /** Offer discount on this line (PranaJiva offers); 0 or absent when none. */
+  discountPaise?: number
   spec: Record<string, unknown>
 }
 
@@ -57,8 +59,10 @@ export interface Cart {
   /** From the brand's fulfilment config. Zero everywhere today, and a setting rather than a rule. */
   deliveryPaise: number
   creditAppliedPaise: number
-  /** Offer discounts. Always 0 in Phase 1 (gifts only); part of the total so Phase 2 changes nothing here. */
+  /** Offer discounts, set by attachOffers; 0 without offers. Never more than the goods less ₹1. */
   discountPaise: number
+  /** Delivery an offer waived; deliveryPaise is then what is still charged. */
+  deliveryWaivedPaise?: number
   payablePaise: number
   /**
    * Offers on this cart (PranaJiva, when the Offers switch is on). Attached at the route boundary by
@@ -198,7 +202,7 @@ async function creditOn(cartId: string, client?: Client): Promise<number> {
  * Never fatal: a config that cannot be read means free delivery, because the alternative is a cart
  * that will not render over a number that is currently zero everywhere.
  */
-async function deliveryFor(brand: Brand, pincode: string | null, items: any[]): Promise<number> {
+export async function deliveryFor(brand: Brand, pincode: string | null, items: any[]): Promise<number> {
   try {
     const subtotal = items.reduce((sum, r) => sum + r.qty * r.unit_price_paise, 0)
     const config = await getEffectiveConfig(brand, pincode, "fulfilment")
@@ -732,11 +736,12 @@ export async function attachOffers(cart: Cart, who?: { phone?: string | null }):
     customerId: cart.customerId,
     phone: who?.phone ?? null,
     items: cart.items,
+    deliveryPaise: cart.deliveryPaise,
   })
   if (!ev.applied.length && !ev.near.length && !ev.skipped.length) return { ...cart, offers: null }
   void recordCartDaily(cart.id, ev)
   return {
-    ...cart,
+    ...withOfferTotals(cart, ev),
     offers: {
       applied: ev.applied,
       gifts: ev.gifts,
@@ -745,5 +750,28 @@ export async function attachOffers(cart: Cart, who?: { phone?: string | null }):
       skipped: ev.skipped,
       signature: ev.signature,
     },
+  }
+}
+
+/**
+ * The cart's totals with an evaluation's money applied: each line's discount, the order discount,
+ * delivery after any waiver, and what is left to pay. Used by the cart screen and by placement, so the
+ * two can never disagree. Credit stays what the wallet holds; placement trims it if it no longer fits.
+ */
+export function withOfferTotals(
+  cart: Cart,
+  ev: { discountPaise: number; deliveryWaivedPaise: number; lineDiscounts: { lineId: string; discountPaise: number }[] }
+): Cart {
+  const per = new Map(ev.lineDiscounts.map((d) => [d.lineId, d.discountPaise]))
+  const discountPaise = ev.discountPaise
+  const deliveryWaivedPaise = Math.min(cart.deliveryPaise, ev.deliveryWaivedPaise)
+  const deliveryPaise = cart.deliveryPaise - deliveryWaivedPaise
+  return {
+    ...cart,
+    items: cart.items.map((i) => ({ ...i, discountPaise: per.get(i.id) ?? 0 })),
+    discountPaise,
+    deliveryPaise,
+    deliveryWaivedPaise,
+    payablePaise: Math.max(0, cart.subtotalPaise + deliveryPaise - discountPaise - cart.creditAppliedPaise),
   }
 }

@@ -1,7 +1,17 @@
 import type { MedusaRequest, MedusaResponse } from "@medusajs/medusa"
 
 import { isValidOpsServiceKey, OPS_SERVICE_KEY_HEADER } from "../../../../services/baker-portal/ops-service-auth"
-import { createDraft, marginCheck, publish, report, saveDraft, setStatus, simulate } from "../../../../services/offers/admin"
+import {
+  createDraft,
+  getOfferSettings,
+  marginCheck,
+  publish,
+  report,
+  saveDraft,
+  saveOfferSettings,
+  setStatus,
+  simulate,
+} from "../../../../services/offers/admin"
 import { validateRules, type OfferRules } from "../../../../services/offers/catalogue"
 import { OfferError } from "../../../../services/offers/store"
 import { PermissionError } from "../../../../services/ops-auth"
@@ -14,9 +24,9 @@ import { getOrdersDbPool } from "../../../../services/orders/db"
  * here, so the permission checks and the audit log cannot be gone round. Every call names the person
  * (actorEmail), checked against OPS users and permissions in services/ops-auth.
  *
- * Actions: create, save, publish, pause, resume, end, margin, simulate, report.
+ * Actions: create, save, publish, pause, resume, end, margin, simulate, report, settings, save_settings.
  */
-const ACTIONS = ["create", "save", "publish", "pause", "resume", "end", "margin", "simulate", "report"] as const
+const ACTIONS = ["create", "save", "publish", "pause", "resume", "end", "margin", "simulate", "report", "settings", "save_settings"] as const
 
 export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<void> {
   if (!isValidOpsServiceKey(req.headers[OPS_SERVICE_KEY_HEADER] as string | undefined)) {
@@ -42,7 +52,7 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
         res.json({ ok: true })
         return
       case "publish":
-        res.json(await publish({ actorEmail, id, overrideNote: body.overrideNote ?? null }))
+        res.json(await publish({ actorEmail, id, overrideNote: body.overrideNote ?? null, acknowledgeHighDiscount: body.acknowledgeHighDiscount === true }))
         return
       case "pause":
       case "resume":
@@ -61,7 +71,21 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
         return
       }
       case "simulate":
-        res.json(await simulate({ id, items: Array.isArray(body.items) ? body.items : [], signedIn: Boolean(body.signedIn), paymentMethod: body.paymentMethod ?? null }))
+        res.json(
+          await simulate({
+            id,
+            items: Array.isArray(body.items) ? body.items : [],
+            signedIn: Boolean(body.signedIn),
+            paymentMethod: body.paymentMethod ?? null,
+            deliveryPaise: body.deliveryPaise === null || body.deliveryPaise === undefined ? null : Number(body.deliveryPaise),
+          })
+        )
+        return
+      case "settings":
+        res.json(await getOfferSettings())
+        return
+      case "save_settings":
+        res.json(await saveOfferSettings({ actorEmail, highDiscountWarnBps: Number(body.highDiscountWarnBps) }))
         return
       case "report":
         res.json(await report(id))

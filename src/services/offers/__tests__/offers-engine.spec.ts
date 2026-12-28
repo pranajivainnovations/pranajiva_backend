@@ -2,13 +2,13 @@
  * The offers engine and catalogue rules, as pure functions — no database. The database half
  * (placement, limits, payment, cancel, stock, permissions) is offers-stock-db.spec.ts.
  */
-import { validateRules, emptyRules, type OfferRules } from "../catalogue"
+import { validateRules, emptyRules, type FreeItemsReward, type OfferRules } from "../catalogue"
 import { displayStatus, evaluateOffers, signatureOf, type CampaignForEval, type CartLineFacts, type GiftInfo, type Usage } from "../evaluate"
 import { applyAvailability, type AvailabilityRules } from "../../stock/availability"
 
 const NOW = new Date("2026-12-24T10:00:00Z")
 
-const ubtanRules: OfferRules = {
+const ubtanRules: OfferRules & { reward: FreeItemsReward } = {
   conditions: [{ type: "product_in_cart", variantIds: ["v_ub100"], minQty: 1 }],
   reward: { type: "free_items", items: [{ variantId: "v_ub250", qty: 1 }], choice: "all", per: "order", maxPerOrder: 1 },
 }

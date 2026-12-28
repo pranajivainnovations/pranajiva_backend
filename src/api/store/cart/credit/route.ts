@@ -1,6 +1,6 @@
 import type { MedusaRequest, MedusaResponse } from "@medusajs/medusa"
 
-import { getCart } from "../../../../services/orders/cart"
+import { attachOffers, getCart } from "../../../../services/orders/cart"
 import { applyCartCredit, releaseCartCredit } from "../../../../services/wallet/cart-credit"
 import { fail, quoted } from "../route"
 
@@ -38,7 +38,9 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
   }
 
   try {
-    const cart = await getCart(body.cart_id)
+    /* With offers attached, so credit is measured on what the customer actually pays for goods. */
+    const base = await getCart(body.cart_id)
+    const cart = base ? await attachOffers(base) : null
     if (!cart) {
       res.status(404).json({ error: "Your cart has expired.", code: "no_cart" })
       return

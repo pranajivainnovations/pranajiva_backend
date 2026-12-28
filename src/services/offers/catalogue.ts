@@ -4,52 +4,134 @@
  * types. Adding a type is one entry here plus its evaluation in evaluate.ts; no campaign ever needs
  * code.
  *
- * Phase 1 (approved 24 Dec 2026) is gifts: free items for buying products (by variant, product or
- * category) or for reaching a cart value, one gift per order or one per qualifying unit, a fixed set
- * of items or the customer's choice of one. Money-off types arrive in Phase 2 in this same file.
+ * Phase 1 (24 Dec 2026): free items for buying products (by size, product, pillar or sub-group) or for
+ * reaching a spend, once per order or per qualifying set, all listed items or the customer's pick.
+ *
+ * Phase 2 (approved 28 Dec 2026), added beside Phase 1 so every stored rules document stays valid:
+ *   - money_off      fixed ₹ or a percentage, on the qualifying items or the whole cart, optional cap
+ *   - set_price      "any 3 for ₹799": each complete set is charged a fixed price
+ *   - free_delivery  the brand's delivery charge waived for the order
+ *   - tiered         thresholds, each with its own reward; the highest reached or all reached
+ *   - bundle         a condition of slots ("one cleanser + one oil"), each filled from its own group
+ *
+ * Products are always chosen by id — size, product handle, pillar or sub-group — never by name.
  */
 
-export interface ProductInCartCondition {
-  type: "product_in_cart"
+export interface ProductGroup {
   /** Any of these qualifies. Empty lists are ignored; at least one list must name something. */
   variantIds?: string[]
   productHandles?: string[]
   pillarIds?: string[]
   subgroupIds?: string[]
-  /** Units of qualifying products needed for one application. */
+}
+
+export interface ProductInCartCondition extends ProductGroup {
+  type: "product_in_cart"
+  /** Units of qualifying products needed for one application (one "set"). */
   minQty: number
 }
 
 export interface CartValueCondition {
   type: "cart_value"
-  /** Merchandise value (what the customer pays for goods, before delivery and credit). */
+  /**
+   * Goods value needed: what the customer pays for goods after item discounts from offers applied
+   * before this one, before delivery and wallet credit. Never counts this offer's own reward or any gift.
+   */
   minPaise: number
 }
 
-export type Condition = ProductInCartCondition | CartValueCondition
+export interface BundleSlot extends ProductGroup {
+  /** What the slot is called on screen ("a cleanser"). */
+  label?: string
+  /** Units this slot needs in each set. */
+  qty: number
+}
+
+export interface BundleCondition {
+  type: "bundle"
+  /** One set = every slot filled. A unit fills at most one slot of one set. */
+  slots: BundleSlot[]
+}
+
+export type Condition = ProductInCartCondition | CartValueCondition | BundleCondition
 
 export interface FreeItemsReward {
   type: "free_items"
   items: { variantId: string; qty: number }[]
   /** "all": every listed item is given. "one": the customer picks one (the first is preselected). */
   choice: "all" | "one"
-  /** "order": once per order. "qualifying_unit": once per minQty qualifying units. */
+  /** "order": once per order. "qualifying_unit": once per qualifying set. */
   per: "order" | "qualifying_unit"
   /** Most applications in one order; null = no limit beyond the campaign's own limits. */
   maxPerOrder: number | null
 }
 
-export type Reward = FreeItemsReward
+/** How a percentage is turned into paise. The default never rounds in anyone's favour beyond a paisa. */
+export type Rounding = "paise" | "rupee_down" | "rupee_up"
+
+export interface MoneyOffReward {
+  type: "money_off"
+  kind: "percent" | "fixed"
+  /** Percent in basis points (1000 = 10%). Percent offers only. */
+  percentBps?: number
+  /** Fixed amount. Fixed offers only. */
+  amountPaise?: number
+  /** "qualifying": only the items that met the condition. "cart": every paid item. */
+  scope: "qualifying" | "cart"
+  /** Fixed offers: once per order, or once per qualifying set. Percent offers are per order. */
+  per: "order" | "qualifying_unit"
+  maxPerOrder: number | null
+  /** Most this offer takes off one order; null = no cap. */
+  capPaise: number | null
+  /** Percent offers. Absent = "paise" (rounded down to the paisa). */
+  rounding?: Rounding
+}
+
+export interface SetPriceReward {
+  type: "set_price"
+  /** What one complete set costs. A set that would cost more than its items is not discounted. */
+  pricePaise: number
+  maxPerOrder: number | null
+}
+
+export interface FreeDeliveryReward {
+  type: "free_delivery"
+}
+
+/** What a tier can give: one simple reward each. */
+export type TierReward = FreeItemsReward | MoneyOffReward | FreeDeliveryReward
+
+export interface TieredReward {
+  type: "tiered"
+  /** "highest": only the highest tier reached. "cumulative": every tier reached, together. */
+  mode: "highest" | "cumulative"
+  /** What the thresholds measure: goods value (paise) or qualifying units. */
+  measure: "cart_value" | "qualifying_units"
+  /** Ascending, strictly increasing thresholds. */
+  tiers: { min: number; reward: TierReward }[]
+}
+
+export type Reward = FreeItemsReward | MoneyOffReward | SetPriceReward | FreeDeliveryReward | TieredReward
+
+/**
+ * How units are picked into sets (set prices and bundles). Both are deterministic and named for what
+ * they do — neither is claimed to be the best possible saving in every basket.
+ *   higher_priced_first  the dearer units fill sets first (the larger saving on a fixed set price)
+ *   lower_priced_first   the cheaper units fill sets first
+ */
+export type Matching = "higher_priced_first" | "lower_priced_first"
 
 export interface OfferRules {
   conditions: Condition[]
   reward: Reward
+  /** Set prices and bundles only. Absent = "higher_priced_first". */
+  matching?: Matching
 }
 
 export interface FieldSpec {
   key: string
   label: string
-  unit: "paise" | "count" | "variants" | "products" | "pillars" | "subgroups" | "choice"
+  unit: "paise" | "count" | "variants" | "products" | "pillars" | "subgroups" | "choice" | "bps" | "slots" | "tiers"
   required: boolean
   help: string
   options?: string[]
@@ -63,13 +145,19 @@ export const CONDITION_TYPES: Record<Condition["type"], { label: string; fields:
       { key: "productHandles", label: "Products", unit: "products", required: false, help: "Any size of these products qualifies." },
       { key: "pillarIds", label: "Pillars", unit: "pillars", required: false, help: "Any product placed in these pillars." },
       { key: "subgroupIds", label: "Sub-groups", unit: "subgroups", required: false, help: "Any product placed in these sub-groups." },
-      { key: "minQty", label: "Units needed", unit: "count", required: true, help: "Qualifying units needed for one gift." },
+      { key: "minQty", label: "Units needed", unit: "count", required: true, help: "Qualifying units needed for one set." },
     ],
   },
   cart_value: {
     label: "Spends at least",
     fields: [
-      { key: "minPaise", label: "Minimum spend", unit: "paise", required: true, help: "On goods, before delivery and wallet credit." },
+      { key: "minPaise", label: "Minimum spend", unit: "paise", required: true, help: "On goods after item discounts, before delivery and wallet credit." },
+    ],
+  },
+  bundle: {
+    label: "Buys a bundle",
+    fields: [
+      { key: "slots", label: "Slots", unit: "slots", required: true, help: "Each slot: which products fill it and how many. One set = every slot filled." },
     ],
   },
 }
@@ -84,10 +172,103 @@ export const REWARD_TYPES: Record<Reward["type"], { label: string; fields: Field
       { key: "maxPerOrder", label: "Most per order", unit: "count", required: false, help: "Leave empty for no per-order limit." },
     ],
   },
+  money_off: {
+    label: "Money off",
+    fields: [
+      { key: "kind", label: "Type", unit: "choice", required: true, help: "A percentage or a fixed amount.", options: ["percent", "fixed"] },
+      { key: "percentBps", label: "Percent off", unit: "bps", required: false, help: "Percent offers." },
+      { key: "amountPaise", label: "Amount off", unit: "paise", required: false, help: "Fixed offers." },
+      { key: "scope", label: "Applies to", unit: "choice", required: true, help: "The qualifying items, or the whole cart.", options: ["qualifying", "cart"] },
+      { key: "per", label: "How often", unit: "choice", required: true, help: "Fixed offers: once per order or per qualifying set.", options: ["order", "qualifying_unit"] },
+      { key: "maxPerOrder", label: "Most per order", unit: "count", required: false, help: "Sets counted at most this many times." },
+      { key: "capPaise", label: "Most off one order", unit: "paise", required: false, help: "Leave empty for no cap." },
+      { key: "rounding", label: "Rounding", unit: "choice", required: false, help: "Percent offers: to the paisa, or a whole rupee down or up.", options: ["paise", "rupee_down", "rupee_up"] },
+    ],
+  },
+  set_price: {
+    label: "Set price",
+    fields: [
+      { key: "pricePaise", label: "Price per set", unit: "paise", required: true, help: "What one complete set costs." },
+      { key: "maxPerOrder", label: "Most sets per order", unit: "count", required: false, help: "Leave empty for no per-order limit." },
+    ],
+  },
+  free_delivery: { label: "Free delivery", fields: [] },
+  tiered: {
+    label: "Tiers",
+    fields: [
+      { key: "mode", label: "Tiers given", unit: "choice", required: true, help: "Only the highest tier reached, or every tier reached.", options: ["highest", "cumulative"] },
+      { key: "measure", label: "Measured on", unit: "choice", required: true, help: "Goods value, or qualifying units.", options: ["cart_value", "qualifying_units"] },
+      { key: "tiers", label: "Tiers", unit: "tiers", required: true, help: "Each tier: a threshold and its reward." },
+    ],
+  },
+}
+
+/** Rewards that take money off the goods. At most one per order unless every offer involved is combinable. */
+export const MONETARY: ReadonlySet<Reward["type"]> = new Set(["money_off", "set_price"])
+
+export function isMonetary(reward: Reward): boolean {
+  if (MONETARY.has(reward.type)) return true
+  return reward.type === "tiered" && reward.tiers.some((t) => MONETARY.has(t.reward.type))
+}
+
+/** Every free-item size a rules document can give, tiers included (for loading gift details). */
+export function giftVariantIds(rules: OfferRules): string[] {
+  const r = rules?.reward as Reward | undefined
+  if (!r) return []
+  if (r.type === "free_items") return r.items.map((i) => i.variantId)
+  if (r.type === "tiered") return r.tiers.flatMap((t) => (t.reward.type === "free_items" ? t.reward.items.map((i) => i.variantId) : []))
+  return []
 }
 
 const isList = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string" && x.length > 0)
 const posInt = (v: unknown, min = 1) => Number.isInteger(v) && (v as number) >= min
+const optPosInt = (v: unknown) => v === null || v === undefined || posInt(v)
+const GROUP_LISTS = ["variantIds", "productHandles", "pillarIds", "subgroupIds"] as const
+
+function groupProblems(g: any, where: string): string[] {
+  const p: string[] = []
+  for (const k of GROUP_LISTS) if (g[k] !== undefined && !isList(g[k])) p.push(`${where}: ${k} must be a list of ids.`)
+  if (!GROUP_LISTS.some((k) => isList(g[k]) && g[k].length)) p.push(where === "Condition" ? "Choose which products qualify." : `${where}: choose which products fill it.`)
+  return p
+}
+
+function freeItemsProblems(w: any, hasSets: boolean, inTier: boolean): string[] {
+  const p: string[] = []
+  if (!Array.isArray(w.items) || !w.items.length) p.push("Add at least one free item.")
+  else {
+    const ids = new Set<string>()
+    for (const it of w.items) {
+      if (!it || typeof it.variantId !== "string" || !it.variantId) p.push("Every free item needs a size.")
+      else if (ids.has(it.variantId)) p.push("A free item is listed twice.")
+      else ids.add(it.variantId)
+      if (!posInt(it?.qty)) p.push("Free quantity must be a whole number of 1 or more.")
+    }
+  }
+  if (!["all", "one"].includes(w.choice)) p.push('Choose whether the customer gets "all" items or picks "one".')
+  if (!["order", "qualifying_unit"].includes(w.per)) p.push("Choose how often the gift applies.")
+  if (!optPosInt(w.maxPerOrder)) p.push("Most per order must be a whole number of 1 or more, or empty.")
+  if (w.per === "qualifying_unit" && !hasSets) p.push('"Once per qualifying set" needs a "Buys a product" or "Buys a bundle" condition to count units from.')
+  if (inTier && (w.choice !== "all" || w.per !== "order")) p.push("A tier's free items are given once per order, all of them.")
+  return p
+}
+
+function moneyOffProblems(w: any, hasSets: boolean, inTier: boolean): string[] {
+  const p: string[] = []
+  if (w.kind === "percent") {
+    if (!posInt(w.percentBps) || w.percentBps > 9500) p.push("Percent off must be more than 0% and at most 95%.")
+    if (w.rounding !== undefined && !["paise", "rupee_down", "rupee_up"].includes(w.rounding)) p.push("Choose how the percentage is rounded.")
+    if (w.per !== "order") p.push("A percentage applies once per order.")
+  } else if (w.kind === "fixed") {
+    if (!posInt(w.amountPaise)) p.push("Amount off must be more than ₹0.")
+  } else p.push('Choose "percent" or "fixed" money off.')
+  if (!["qualifying", "cart"].includes(w.scope)) p.push("Choose whether money comes off the qualifying items or the whole cart.")
+  if (!["order", "qualifying_unit"].includes(w.per)) p.push("Choose how often the money off applies.")
+  if (w.per === "qualifying_unit" && !hasSets) p.push('"Once per qualifying set" needs a "Buys a product" or "Buys a bundle" condition to count units from.')
+  if (!optPosInt(w.maxPerOrder)) p.push("Most per order must be a whole number of 1 or more, or empty.")
+  if (!optPosInt(w.capPaise)) p.push("The cap must be more than ₹0, or empty.")
+  if (inTier && w.per !== "order") p.push("A tier's money off applies once per order.")
+  return p
+}
 
 /** Every problem with a rules document, in plain words. Empty = valid. */
 export function validateRules(input: unknown): string[] {
@@ -107,37 +288,60 @@ export function validateRules(input: unknown): string[] {
       if (seen.has(c.type)) problems.push(`"${CONDITION_TYPES[c.type as Condition["type"]].label}" is listed twice.`)
       seen.add(c.type)
       if (c.type === "product_in_cart") {
-        const lists = ["variantIds", "productHandles", "pillarIds", "subgroupIds"]
-        for (const k of lists) if (c[k] !== undefined && !isList(c[k])) problems.push(`${k} must be a list of ids.`)
-        if (!lists.some((k) => isList(c[k]) && c[k].length)) problems.push("Choose which products qualify.")
+        problems.push(...groupProblems(c, "Condition"))
         if (!posInt(c.minQty)) problems.push("Units needed must be a whole number of 1 or more.")
       }
       if (c.type === "cart_value" && !posInt(c.minPaise)) problems.push("Minimum spend must be more than ₹0.")
+      if (c.type === "bundle") {
+        if (!Array.isArray(c.slots) || !c.slots.length) problems.push("A bundle needs at least one slot.")
+        else if (c.slots.length > 6) problems.push("A bundle can have at most 6 slots.")
+        else c.slots.forEach((s: any, i: number) => {
+          const name = `Slot ${i + 1}`
+          if (!s || typeof s !== "object") return problems.push(`${name} is empty.`)
+          problems.push(...groupProblems(s, name))
+          if (!posInt(s.qty) || s.qty > 20) problems.push(`${name}: units must be a whole number from 1 to 20.`)
+        })
+      }
     }
+    if (seen.has("product_in_cart") && seen.has("bundle")) problems.push('Use "Buys a product" or "Buys a bundle", not both.')
+  }
+
+  const conds = Array.isArray(r.conditions) ? (r.conditions as any[]) : []
+  const hasSets = conds.some((c) => c?.type === "product_in_cart" || c?.type === "bundle")
+  if (r.matching !== undefined && !["higher_priced_first", "lower_priced_first"].includes(r.matching as string)) {
+    problems.push("Choose how units are picked into sets.")
   }
 
   const w = r.reward as any
   if (!w || !(w.type in REWARD_TYPES)) {
     problems.push("Choose a reward.")
   } else if (w.type === "free_items") {
-    if (!Array.isArray(w.items) || !w.items.length) problems.push("Add at least one free item.")
+    problems.push(...freeItemsProblems(w, hasSets, false))
+  } else if (w.type === "money_off") {
+    problems.push(...moneyOffProblems(w, hasSets, false))
+  } else if (w.type === "set_price") {
+    if (!posInt(w.pricePaise)) problems.push("The set price must be more than ₹0.")
+    if (!optPosInt(w.maxPerOrder)) problems.push("Most sets per order must be a whole number of 1 or more, or empty.")
+    if (!hasSets) problems.push('A set price needs a "Buys a product" or "Buys a bundle" condition to make sets from.')
+  } else if (w.type === "tiered") {
+    if (!["highest", "cumulative"].includes(w.mode)) problems.push("Choose whether the highest tier or every tier reached applies.")
+    if (!["cart_value", "qualifying_units"].includes(w.measure)) problems.push("Choose what the tiers are measured on.")
+    if (!Array.isArray(w.tiers) || w.tiers.length < 1) problems.push("Add at least one tier.")
+    else if (w.tiers.length > 6) problems.push("A campaign can have at most 6 tiers.")
     else {
-      const ids = new Set<string>()
-      for (const it of w.items) {
-        if (!it || typeof it.variantId !== "string" || !it.variantId) problems.push("Every free item needs a size.")
-        else if (ids.has(it.variantId)) problems.push("A free item is listed twice.")
-        else ids.add(it.variantId)
-        if (!posInt(it?.qty)) problems.push("Free quantity must be a whole number of 1 or more.")
-      }
+      let last = 0
+      w.tiers.forEach((t: any, i: number) => {
+        const name = `Tier ${i + 1}`
+        if (!t || !posInt(t.min) || t.min <= last) problems.push(`${name}: thresholds must be whole numbers, each higher than the one before.`)
+        else last = t.min
+        const tr = t?.reward
+        if (!tr || !["free_items", "money_off", "free_delivery"].includes(tr.type)) problems.push(`${name}: choose free items, money off or free delivery.`)
+        else if (tr.type === "free_items") problems.push(...freeItemsProblems(tr, hasSets, true).map((x) => `${name}: ${x}`))
+        else if (tr.type === "money_off") problems.push(...moneyOffProblems(tr, hasSets, true).map((x) => `${name}: ${x}`))
+      })
     }
-    if (!["all", "one"].includes(w.choice)) problems.push('Choose whether the customer gets "all" items or picks "one".')
-    if (!["order", "qualifying_unit"].includes(w.per)) problems.push("Choose how often the gift applies.")
-    if (w.maxPerOrder !== null && w.maxPerOrder !== undefined && !posInt(w.maxPerOrder)) {
-      problems.push("Most per order must be a whole number of 1 or more, or empty.")
-    }
-    const hasProduct = Array.isArray(r.conditions) && r.conditions.some((c: any) => c?.type === "product_in_cart")
-    if (w.per === "qualifying_unit" && !hasProduct) {
-      problems.push('"Once per qualifying set" needs a "Buys a product" condition to count units from.')
+    if (w.measure === "qualifying_units" && !conds.some((c) => c?.type === "product_in_cart")) {
+      problems.push('Tiers measured on units need a "Buys a product" condition to count from.')
     }
   }
   return problems
@@ -149,4 +353,38 @@ export function emptyRules(): OfferRules {
     conditions: [{ type: "product_in_cart", variantIds: [], productHandles: [], pillarIds: [], subgroupIds: [], minQty: 1 }],
     reward: { type: "free_items", items: [], choice: "all", per: "order", maxPerOrder: 1 },
   }
+}
+
+const rupees = (p: number) => `₹${(p / 100).toLocaleString("en-IN", { maximumFractionDigits: 2 })}`
+const pct = (bps: number) => `${(bps / 100).toLocaleString("en-IN", { maximumFractionDigits: 2 })}%`
+
+function describeSimple(w: TierReward | SetPriceReward, giftTitle: (id: string) => string): string {
+  if (w.type === "free_delivery") return "Free delivery"
+  if (w.type === "set_price") return `${rupees(w.pricePaise)} a set`
+  if (w.type === "money_off") {
+    const amount = w.kind === "percent" ? `${pct(w.percentBps ?? 0)} off` : `${rupees(w.amountPaise ?? 0)} off`
+    const cap = w.capPaise ? ` (up to ${rupees(w.capPaise)})` : ""
+    return `${amount}${w.scope === "cart" ? " your order" : ""}${w.per === "qualifying_unit" ? " each set" : ""}${cap}`
+  }
+  const names = w.items.map((i) => `${i.qty > 1 ? `${i.qty} × ` : ""}${giftTitle(i.variantId)}`)
+  return `Free ${w.choice === "one" ? names.join(" or ") : names.join(" + ")}`
+}
+
+/**
+ * The reward in one plain line for screens that list offers ("10% off", "Any 3 for ₹799").
+ * Conditional wording only: never a product's price.
+ */
+export function describeReward(rules: OfferRules, giftTitle: (id: string) => string = (id) => id): string {
+  const w = rules.reward
+  if (w.type === "tiered") {
+    const unit = (n: number) => (w.measure === "cart_value" ? `Spend ${rupees(n)}` : `Buy ${n}`)
+    return w.tiers.map((t) => `${unit(t.min)}: ${describeSimple(t.reward, giftTitle)}`).join(" · ")
+  }
+  if (w.type === "set_price") {
+    const product = rules.conditions.find((c) => c.type === "product_in_cart") as ProductInCartCondition | undefined
+    const bundle = rules.conditions.find((c) => c.type === "bundle") as BundleCondition | undefined
+    const units = product ? product.minQty : (bundle?.slots ?? []).reduce((n, s) => n + s.qty, 0)
+    return `Any ${units} for ${rupees(w.pricePaise)}`
+  }
+  return describeSimple(w, giftTitle)
 }
