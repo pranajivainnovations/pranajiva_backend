@@ -84,13 +84,15 @@ dbDescribe("offers and stock (throwaway Postgres)", () => {
     await c.connect()
     await c.query(`
       DROP SCHEMA IF EXISTS orders, pranajiva, offers, ops_auth, baker_network CASCADE;
-      DROP TABLE IF EXISTS product_variant_money_amount, money_amount, product_variant, product, product_collection CASCADE;
+      DROP TABLE IF EXISTS product_variant_money_amount, money_amount, product_variant, product, product_collection, product_images, image CASCADE;
       CREATE TABLE product_collection (id varchar PRIMARY KEY, handle varchar, metadata jsonb, deleted_at timestamptz);
       CREATE TABLE product (id varchar PRIMARY KEY, handle varchar, title varchar, thumbnail varchar, status varchar, collection_id varchar, metadata jsonb, deleted_at timestamptz);
       CREATE TABLE product_variant (id varchar PRIMARY KEY, product_id varchar, title varchar, variant_rank int, created_at timestamptz DEFAULT now(),
         updated_at timestamptz DEFAULT now(), deleted_at timestamptz, manage_inventory boolean DEFAULT true, allow_backorder boolean DEFAULT false, inventory_quantity int DEFAULT 100);
       CREATE TABLE money_amount (id varchar PRIMARY KEY, currency_code varchar, amount int, region_id varchar, price_list_id varchar, deleted_at timestamptz);
       CREATE TABLE product_variant_money_amount (id varchar PRIMARY KEY, money_amount_id varchar, variant_id varchar, deleted_at timestamptz);
+      CREATE TABLE image (id varchar PRIMARY KEY, url varchar, created_at timestamptz DEFAULT now(), deleted_at timestamptz);
+      CREATE TABLE product_images (product_id varchar, image_id varchar);
       CREATE SCHEMA baker_network;
       CREATE TABLE baker_network.ops_users (email text, is_active boolean);
       INSERT INTO baker_network.ops_users VALUES ('${OWNER}', true), ('${STAFF}', true), ('${GONE}', false);
@@ -108,6 +110,13 @@ dbDescribe("offers and stock (throwaway Postgres)", () => {
         await q(`INSERT INTO money_amount VALUES ($1, 'inr', $2, NULL, NULL, NULL)`, [`m_${vid}`, price])
         await q(`INSERT INTO product_variant_money_amount VALUES ($1, $2, $3, NULL)`, [`x_${vid}`, `m_${vid}`, vid])
       }
+    }
+    /* Pack shots named by pack and size, as in the real catalogue: the refill must show its pouch, not the jar. */
+    const IMG = "https://img.test/herbal-body-ubtan/"
+    await q(`UPDATE product SET thumbnail = $1 WHERE id = 'p_ub'`, [IMG + "jar-100g-front.png"])
+    for (const f of ["jar-100g-angle.png", "refill-250g-front.png", "jar-and-refill.png"]) {
+      await q(`INSERT INTO image (id, url) VALUES ($1, $2)`, [`i_${f}`, IMG + f])
+      await q(`INSERT INTO product_images VALUES ('p_ub', $1)`, [`i_${f}`])
     }
     await q(`INSERT INTO product (id, handle, title, status, collection_id, metadata) VALUES ('p_cake', 'choco', 'Cake', 'published', 'col_cf', '{}')`)
     await q(`INSERT INTO product_variant (id, product_id, title) VALUES ('v_cake', 'p_cake', '1 kg')`)
@@ -224,7 +233,8 @@ dbDescribe("offers and stock (throwaway Postgres)", () => {
     expect(cart.subtotalPaise).toBe(29900)
     const shown = await attachOffers(cart)
     expect(shown.payablePaise).toBe(29900)
-    expect(shown.offers!.gifts).toEqual([expect.objectContaining({ variantId: "v_ub250", qty: 1, listUnitPaise: 59900 })])
+    expect(shown.offers!.gifts).toEqual([expect.objectContaining({ variantId: "v_ub250", qty: 1, listUnitPaise: 59900, thumbnail: "https://img.test/herbal-body-ubtan/refill-250g-front.png" })])
+    expect(cart.items[0].thumbnail).toBe("https://img.test/herbal-body-ubtan/jar-100g-front.png")
     expect(shown.items).toHaveLength(1)
 
     const pub = await publicOffers()

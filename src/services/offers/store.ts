@@ -1,4 +1,5 @@
 import { getOrdersDbPool } from "../orders/db"
+import { variantThumbnails } from "../orders/variant-image"
 import type { OfferRules } from "./catalogue"
 import {
   evaluateOffers,
@@ -164,12 +165,13 @@ export async function giftInfo(db: Q, campaigns: CampaignForEval[]): Promise<Map
       WHERE v.id = ANY($1::text[]) AND v.deleted_at IS NULL AND p.deleted_at IS NULL`,
     [ids]
   )
+  const shots = await variantThumbnails(db, rows.map((r) => r.id))
   for (const r of rows) {
     out.set(r.id, {
       variantId: r.id,
       title: [r.product_title, r.variant_title].filter(Boolean).join(" — "),
       productHandle: r.handle,
-      thumbnail: r.thumbnail ?? null,
+      thumbnail: shots.get(r.id) ?? r.thumbnail ?? null,
       listUnitPaise: Number(r.amount ?? 0),
     })
   }

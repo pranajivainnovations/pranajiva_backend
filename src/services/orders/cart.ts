@@ -1,4 +1,5 @@
 import { getOrdersDbPool } from "./db"
+import { variantThumbnails } from "./variant-image"
 import { evaluatePrice, persistEvaluation } from "../pricing/pricing-engine"
 import { getCartCredit, quoteCartCredit } from "../wallet/cart-credit"
 import { getEffectiveConfig } from "../wallet/reward-config"
@@ -300,7 +301,7 @@ async function resolvePrice(input: {
       title: [rows[0].product_title, rows[0].variant_title].filter(Boolean).join(" — "),
       /* Frozen with the title and for the same reason: a cart that re-reads the catalogue to draw
          itself shows a picture that can change under somebody between adding and paying. */
-      thumbnail: rows[0].thumbnail ?? null,
+      thumbnail: (await variantThumbnails(db, [input.refId])).get(input.refId) ?? rows[0].thumbnail ?? null,
       metadata: rows[0].metadata ?? null,
       priceEvaluationId: null,
     }
