@@ -1,5 +1,5 @@
 import { offerLinkFor } from "../offers/store"
-import { withOfferLink } from "../offers/links"
+import { offerWordingOutsideLink, withOfferLink } from "../offers/links"
 import { isMissingSchema, metaDb } from "./db"
 import {
   findLinkedPage,
@@ -553,6 +553,13 @@ export async function saveCampaign(input: Record<string, any> & { accountId: str
   const offerCampaignId = input.offerCampaignId ? String(input.offerCampaignId) : null
   if (offerCampaignId && !/^[0-9a-f-]{36}$/i.test(offerCampaignId)) throw new IgError("Choose the offer again.")
   if (dmTexts.some((t) => t.includes("{offer}")) && !offerCampaignId) throw new IgError("A DM uses {offer} but no offer is chosen.")
+  if (offerCampaignId) {
+    const stray = offerWordingOutsideLink(dmTexts)
+    if (stray)
+      throw new IgError(
+        `Put the offer wording on the {offer} line, so it is left out when the offer stops. This line would stay: “${stray.slice(0, 120)}”`,
+      )
+  }
   if ([...replyTexts, ...lateTexts].some((t) => /https?:\/\//i.test(t) || t.includes("{link}") || t.includes("{offer}")))
     throw new IgError("Keep links out of public replies — Instagram treats links in comments as spam. Put them in the DM.")
 

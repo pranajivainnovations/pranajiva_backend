@@ -35,17 +35,53 @@ export function offerPageLink(ref: string, opts: { channel?: string | null; utmC
   return `${SITE}/offers/${encodeURIComponent(ref)}${query(opts, false)}`
 }
 
+/*
+ * Wording that promises an offer, in English, Hinglish and Hindi. Hindi is matched as plain text
+ * (Devanagari has no \b) after the nukta is stripped, so फ़्री and फ्री read the same.
+ */
+const OFFER_WORDING: RegExp[] = [
+  /\d+\s*%/,
+  /\b(discount|coupon|promo(tion)?|voucher|cashback|offer|deal|sale)s?\b/i,
+  /(₹|\brs\.?|\binr)\s*\d[\d,]*\s*off\b/i,
+  /\b\d[\d,]*\s*off\b/i,
+  /\bsave\s*(₹|rs\.?|inr)?\s*\d/i,
+  /\bfree\s+(gift|refill|sample|delivery|shipping|jar|pouch|pack|product|item)s?\b/i,
+  /\bbuy\s+\d+\s+get\b/i,
+  /\bcode\b/i,
+  /ऑफर|मुफ्त|फ्री|छूट|डिस्काउंट|कूपन|कोड|सेल/,
+]
+
+function promisesOffer(line: string): boolean {
+  const s = line.normalize("NFD").replace(/\u093C/g, "")
+  return OFFER_WORDING.some((re) => re.test(s))
+}
+
+/**
+ * For a message tied to an offer: the first line that talks about the offer but is not the {offer}
+ * line, or null. Such a line would stay in the message after the offer stops, so saving refuses it.
+ */
+export function offerWordingOutsideLink(texts: string[]): string | null {
+  for (const text of texts) {
+    for (const line of String(text ?? "").split("\n")) {
+      if (line.includes("{offer}")) continue
+      if (promisesOffer(line)) return line.trim()
+    }
+  }
+  return null
+}
+
 /**
  * Puts the offer link into a message at send time. With no link (the offer is not running), every
  * line that mentions {offer} is left out, so a message never points at an expired, paused or
- * exhausted offer and never carries a dangling "Shop the offer:".
+ * exhausted offer and never carries a dangling "Shop the offer:". Any other line that still talks
+ * about the offer goes too (saving already refuses these; this covers messages saved before that).
  */
 export function withOfferLink(text: string, link: string | null): string {
   if (!text.includes("{offer}")) return text
   if (link) return text.replace(/\{offer\}/g, link)
   return text
     .split("\n")
-    .filter((line) => !line.includes("{offer}"))
+    .filter((line) => !line.includes("{offer}") && !promisesOffer(line))
     .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim()

@@ -12,7 +12,7 @@ import {
   type EvalContext,
   type Usage,
 } from "../evaluate"
-import { offerPageLink, shareLink, withOfferLink } from "../links"
+import { offerPageLink, offerWordingOutsideLink, shareLink, withOfferLink } from "../links"
 import { describeForGoogle, type MerchantCampaign, type MerchantFacts } from "../merchant"
 
 jest.mock("../../orders/db", () => ({ getOrdersDbPool: () => ({ query: jest.fn() }) }))
@@ -177,6 +177,27 @@ describe("links", () => {
     expect(withOfferLink(dm, null)).toBe("Here is your guide: https://x.test/guide\nEnjoy!")
     expect(withOfferLink("{offer}", null)).toBe("")
     expect(withOfferLink("No offer here", null)).toBe("No offer here")
+  })
+
+  it("finds offer wording that sits outside the {offer} line (English, Hinglish, Hindi)", () => {
+    const ok = "Namaste! Here is your guide: {link}\n15% off your first order with code GLOW10: {offer}\nEnjoy!"
+    expect(offerWordingOutsideLink([ok])).toBeNull()
+    expect(offerWordingOutsideLink(["Thanks for asking!", "Get 15% off today\n{offer}"])).toBe("Get 15% off today")
+    expect(offerWordingOutsideLink(["Use code GLOW10 at checkout\n{offer}"])).toBe("Use code GLOW10 at checkout")
+    expect(offerWordingOutsideLink(["FREE refill with every jar!\n{offer}"])).toBe("FREE refill with every jar!")
+    expect(offerWordingOutsideLink(["Flat ₹100 off\n{offer}"])).toBe("Flat ₹100 off")
+    expect(offerWordingOutsideLink(["Buy 2 get 1\n{offer}"])).toBe("Buy 2 get 1")
+    expect(offerWordingOutsideLink(["Naye saal ka offer!\n{offer}"])).toBe("Naye saal ka offer!")
+    expect(offerWordingOutsideLink(["नए साल पर 250 ग्राम रिफिल फ़्री\n{offer}"])).toBe("नए साल पर 250 ग्राम रिफिल फ़्री")
+    expect(offerWordingOutsideLink(["यह ऑफर 1 जनवरी तक है\n{offer}"])).toBe("यह ऑफर 1 जनवरी तक है")
+    // Ordinary wording is not mistaken for a promise.
+    expect(offerWordingOutsideLink(["Feel free to ask anything.\nUbtan works best on damp skin.\n{offer}"])).toBeNull()
+  })
+
+  it("an offer that stops takes all of its wording with it", () => {
+    const dm = "Namaste!\nNaye saal ka offer: free 250 g refill\nClaim it: {offer}\nOur guide: https://x.test/guide"
+    expect(withOfferLink(dm, null)).toBe("Namaste!\nOur guide: https://x.test/guide")
+    expect(withOfferLink(dm, "https://pranajiva.in/offers/x")).toContain("free 250 g refill")
   })
 
   it("generated codes avoid look-alike characters and keep the prefix", () => {
