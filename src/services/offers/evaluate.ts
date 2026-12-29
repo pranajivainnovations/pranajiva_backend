@@ -1,4 +1,5 @@
 import type {
+  Audience,
   BundleCondition,
   Condition,
   FreeItemsReward,
@@ -56,6 +57,12 @@ export interface CampaignForEval {
   giftAllocation: number | null
   /** Most money this campaign may take off across all orders; null = no budget. */
   discountBudgetPaise?: number | null
+  /**
+   * Phase 3. "automatic" (absent = automatic): applies to every cart that meets the rules, as every
+   * Phase 1 and 2 offer does. "code": applies only to a cart holding a valid code for it, typed in
+   * the bag or arriving through a shared /o/CODE link (a link is a code in a URL).
+   */
+  access?: "automatic" | "code"
   versionId: string
   version: number
   rules: OfferRules
@@ -100,6 +107,31 @@ export interface EvalContext {
   gifts: Map<string, GiftInfo>
   /** The delivery charge before offers. 0 while delivery is free. */
   deliveryPaise?: number
+  /** Phase 3: valid codes the cart holds, by campaign. Absent = none. */
+  codes?: Map<string, { codeId: string; code: string; channel?: string | null }>
+  /** Phase 3: the signed-in customer's PranaJiva history, for audience rules. Null for a guest. */
+  customer?: CustomerFacts | null
+}
+
+/** One genuine PranaJiva order, as the audience rules see it. */
+export interface FactOrder {
+  placedAt: Date
+  payablePaise: number
+  items: { variantId: string; productHandle: string | null; pillarIds: string[]; subgroupIds: string[] }[]
+}
+
+/** Read-only facts about the signed-in customer (store.ts loads them; nothing here reads the DB). */
+export interface CustomerFacts {
+  /** Genuine orders (paid, not cancelled, not a test), oldest first, by this customer or this mobile. */
+  orders: FactOrder[]
+  /** Orders placed and still waiting for payment (not cancelled, not a test). */
+  pendingOrders: number
+  /** Joined through someone's referral. */
+  referred: boolean
+  /** People this customer referred who have placed a genuine PranaJiva order. */
+  paidFriends: number
+  /** When each of their free samples was delivered. */
+  samplesDelivered: Date[]
 }
 
 export interface GiftLine {
@@ -135,6 +167,11 @@ export interface AppliedOffer {
   deliveryWaivedPaise: number
   /** Tiered offers: the tiers given (0-based). */
   tiers?: number[]
+  /** Phase 3: the code that unlocked this offer, when it needed one. */
+  codeId?: string
+  code?: string
+  /** The channel the code's link was opened from (instagram, whatsapp, …), when known. */
+  channel?: string | null
 }
 
 export interface GiftChoice {
@@ -171,6 +208,18 @@ export interface Evaluation {
   deliveryWaivedPaise: number
   /** What the customer was shown. Placement compares it, so a change is told before payment. */
   signature: string
+  /** Phase 3: each code the cart holds and what happened to it, in plain words. */
+  codes?: CodeState[]
+}
+
+export interface CodeState {
+  code: string
+  /** The offer the code belongs to, so the bag shows its reason once (on the code, not again below). */
+  campaignId: string
+  title: string | null
+  /** applied = it is giving its offer; waiting = it will once the cart or sign-in allows; inactive = it cannot be used. */
+  status: "applied" | "waiting" | "inactive"
+  message: string
 }
 
 export type DisplayStatus = "draft" | "scheduled" | "live" | "paused" | "expired" | "exhausted" | "ended"
@@ -531,6 +580,45 @@ function tiered(
   return { outcome: { applications: 1, gifts, choice: null, lineDisc, deliveryWaived, tiers: given }, near }
 }
 
+const DAY_MS = 86_400_000
+
+/**
+ * Why this customer is not in the offer's audience, or null when they are. Pure: the facts were
+ * loaded by the caller. A guest has no facts and is handled before this is called.
+ */
+export function audienceRefusal(list: Audience[] | undefined, f: CustomerFacts, now: Date): string | null {
+  if (!list?.length) return null
+  const daysAgo = (d: Date) => (now.getTime() - d.getTime()) / DAY_MS
+  for (const a of list) {
+    if (a.type === "first_order") {
+      if (f.orders.length || f.pendingOrders) return "This offer is for first orders only."
+    } else if (a.type === "returning") {
+      const spent = f.orders.reduce((n, o) => n + o.payablePaise, 0)
+      const last = f.orders.at(-1)
+      if (f.orders.length < a.minOrders) return "This offer is for returning customers."
+      if (a.minSpendPaise && spent < a.minSpendPaise) return "This offer is for returning customers."
+      if (a.minDaysSinceLast != null && (!last || daysAgo(last.placedAt) < a.minDaysSinceLast)) return "This offer is for customers we have not seen for a while."
+      if (a.maxDaysSinceLast != null && (!last || daysAgo(last.placedAt) > a.maxDaysSinceLast)) return "This offer is for recent customers."
+    } else if (a.type === "referred_friend") {
+      if (!f.referred || f.orders.length || f.pendingOrders) return "This offer is for friends joining through a referral, on their first order."
+    } else if (a.type === "referrer") {
+      if (f.paidFriends < a.minFriends) return "This offer is a thank-you for referring friends who have bought."
+    } else if (a.type === "sample_delivered") {
+      const recent = f.samplesDelivered.filter((d) => daysAgo(d) >= 0 && daysAgo(d) <= a.withinDays)
+      const latest = recent.length ? Math.max(...recent.map((d) => d.getTime())) : null
+      if (latest === null) return "This offer is for customers who recently received a sample."
+      if (f.orders.some((o) => o.placedAt.getTime() > latest)) return "This offer is for your first order after your sample."
+    } else if (a.type === "bought_product") {
+      const ok = f.orders.some((o) => {
+        const d = daysAgo(o.placedAt)
+        return d >= a.minDays && d <= a.maxDays && o.items.some((it) => inGroup(a, { lineId: "", variantId: it.variantId, productId: null, productHandle: it.productHandle, pillarIds: it.pillarIds, subgroupIds: it.subgroupIds, qty: 1, unitPricePaise: 0 }))
+      })
+      if (!ok) return "This offer is for customers due a refill of a product they bought."
+    }
+  }
+  return null
+}
+
 type Run =
   | { kind: "applied"; outcome: Outcome; near: NearOffer | null }
   | { kind: "near"; near: NearOffer }
@@ -549,13 +637,22 @@ function runCampaign(
   const usage = ctx.usage.get(c.id) ?? { redemptions: 0, giftUnits: 0, discountPaise: 0, mine: null }
   if (displayStatus(c, ctx.now, usage) !== "live") return { kind: "none" }
   if (!lines.length) return { kind: "none" }
+  // Phase 3: a code-only offer is invisible to carts without its code.
+  const held = c.access === "code" ? ctx.codes?.get(c.id) : undefined
+  if (c.access === "code" && !held) return { kind: "none" }
 
   const j = judge(c, lines, rem)
   const w = c.rules.reward
   // Tiers are judged by their own thresholds; the campaign's conditions still have to be met first.
   if (!j.ok) return j.near ? { kind: "near", near: j.near } : { kind: "none" }
-  if (c.requireSignIn && !ctx.signedIn) {
-    return { kind: "near", near: { campaignId: c.id, ref: c.ref, title, message: "Sign in at checkout to get this offer.", gapPaise: null, needQty: null } }
+  const audience = c.rules.audience
+  if ((c.requireSignIn || audience?.length) && !ctx.signedIn) {
+    return { kind: "near", near: { campaignId: c.id, ref: c.ref, title, message: audience?.length ? "Sign in at checkout to check this offer." : "Sign in at checkout to get this offer.", gapPaise: null, needQty: null } }
+  }
+  if (audience?.length) {
+    const refusal = ctx.customer ? audienceRefusal(audience, ctx.customer, ctx.now) : "We could not check this offer for your account."
+    // An automatic offer for someone else stays out of sight; a code they hold says why it did not apply.
+    if (refusal) return held ? { kind: "skipped", reason: refusal } : { kind: "none" }
   }
   if (c.prepaidOnly && ctx.paymentMethod === "cod") return { kind: "skipped", reason: "This offer is for prepaid orders only." }
   if (c.perCustomerLimit !== null && usage.mine !== null && usage.mine >= c.perCustomerLimit) {
@@ -683,6 +780,9 @@ export function evaluateOffers(lines: CartLineFacts[], campaigns: CampaignForEva
       lineDiscounts: lineDisc.map((d, i) => ({ lineId: paidLines[i].lineId, discountPaise: d })).filter((x) => x.discountPaise > 0),
       deliveryWaivedPaise: o.deliveryWaived,
       ...(o.tiers ? { tiers: o.tiers } : {}),
+      ...(ctx.codes?.get(c.id) && c.access === "code"
+        ? { codeId: ctx.codes.get(c.id)!.codeId, code: ctx.codes.get(c.id)!.code, channel: ctx.codes.get(c.id)!.channel ?? null }
+        : {}),
     })
   }
 
@@ -702,13 +802,14 @@ export function evaluateOffers(lines: CartLineFacts[], campaigns: CampaignForEva
 
 /** A stable description of what applies: campaign, version, gift quantities, discount and delivery. */
 export function signatureOf(
-  applied: (Pick<AppliedOffer, "campaignId" | "versionId" | "gifts" | "discountPaise"> & { deliveryWaivedPaise?: number })[]
+  applied: (Pick<AppliedOffer, "campaignId" | "versionId" | "gifts" | "discountPaise"> & { deliveryWaivedPaise?: number; codeId?: string })[]
 ): string {
   return applied
     .map(
       (a) =>
         `${a.campaignId}@${a.versionId}:${a.gifts.map((g) => `${g.variantId}x${g.qty}`).sort().join(",")}:${a.discountPaise}` +
-        (a.deliveryWaivedPaise ? `:d${a.deliveryWaivedPaise}` : "")
+        (a.deliveryWaivedPaise ? `:d${a.deliveryWaivedPaise}` : "") +
+        (a.codeId ? `:c${a.codeId}` : "")
     )
     .sort()
     .join("|")

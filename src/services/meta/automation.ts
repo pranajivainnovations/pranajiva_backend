@@ -1,3 +1,5 @@
+import { offerLinkFor } from "../offers/store"
+import { withOfferLink } from "../offers/links"
 import { isMissingSchema, metaDb } from "./db"
 import {
   findLinkedPage,
@@ -484,6 +486,8 @@ interface CampaignRow {
   media_ids: string[] | null
   link_url: string | null
   resource_name: string | null
+  /** Optional PranaJiva offer this campaign advertises (Phase 3); its link fills {offer} in DMs at send time. */
+  offer_campaign_id?: string | null
   once_per_person: boolean
   daily_dm_cap: number
   priority: number
@@ -546,7 +550,10 @@ export async function saveCampaign(input: Record<string, any> & { accountId: str
   const resourceName = String(input.resourceName ?? "").trim().slice(0, 160) || null
   if (linkUrl && !/^https:\/\/[^\s]+$/i.test(linkUrl)) throw new IgError("The link must start with https://")
   if ([...dmTexts, ...replyTexts].some((t) => t.includes("{link}")) && !linkUrl) throw new IgError("A message uses {link} but no link is set.")
-  if ([...replyTexts, ...lateTexts].some((t) => /https?:\/\//i.test(t) || t.includes("{link}")))
+  const offerCampaignId = input.offerCampaignId ? String(input.offerCampaignId) : null
+  if (offerCampaignId && !/^[0-9a-f-]{36}$/i.test(offerCampaignId)) throw new IgError("Choose the offer again.")
+  if (dmTexts.some((t) => t.includes("{offer}")) && !offerCampaignId) throw new IgError("A DM uses {offer} but no offer is chosen.")
+  if ([...replyTexts, ...lateTexts].some((t) => /https?:\/\//i.test(t) || t.includes("{link}") || t.includes("{offer}")))
     throw new IgError("Keep links out of public replies — Instagram treats links in comments as spam. Put them in the DM.")
 
   const starts = input.startsAt ? new Date(input.startsAt) : null
@@ -586,6 +593,13 @@ export async function saveCampaign(input: Record<string, any> & { accountId: str
       )
       id = rows[0].id
     }
+    if (offerCampaignId) {
+      /* Read only: the offer must exist and not have ended. Whether it is running is checked again at every send. */
+      const { rows: offer } = await db.query(`SELECT status FROM offers.campaigns WHERE id = $1::uuid`, [offerCampaignId])
+      if (!offer[0]) throw new IgError("That offer no longer exists.")
+      if (offer[0].status === "ended") throw new IgError("That offer has ended. Choose another or none.")
+    }
+    await db.query(`UPDATE meta.campaigns SET offer_campaign_id = $2 WHERE id = $1`, [id, offerCampaignId])
     for (const t of triggers) {
       await db.query(
         `INSERT INTO meta.campaign_triggers (campaign_id, kind, match_mode, keywords, intent) VALUES ($1, $2, $3, $4, $5)`,
@@ -634,6 +648,7 @@ export async function duplicateCampaign(id: string, opsUserId: string) {
     )
     if (!rows[0]) throw new IgError("That campaign no longer exists.", 404)
     const copy = rows[0].id
+    await db.query(`UPDATE meta.campaigns SET offer_campaign_id = (SELECT offer_campaign_id FROM meta.campaigns WHERE id = $1) WHERE id = $2`, [id, copy])
     await db.query(
       `INSERT INTO meta.campaign_triggers (campaign_id, kind, match_mode, keywords, intent)
        SELECT $2, kind, match_mode, keywords, intent FROM meta.campaign_triggers WHERE campaign_id = $1`,
@@ -1638,6 +1653,21 @@ export async function sendQueue(queueId: string): Promise<void> {
       attempts: Math.max(0, q.attempts - 1),
     })
     return
+  }
+
+  /* {offer} is filled only now, so a DM queued while an offer ran never advertises it after it stops. */
+  if ((q.kind === "dm" || q.kind === "message") && typeof q.text === "string" && q.text.includes("{offer}")) {
+    const { rows: oc } = q.campaign_id
+      ? await metaDb().query(`SELECT offer_campaign_id FROM meta.campaigns WHERE id = $1`, [q.campaign_id])
+      : { rows: [] as any[] }
+    const link = await offerLinkFor(oc[0]?.offer_campaign_id ?? null)
+    q.text = withOfferLink(q.text, link)
+    await finish({ text: q.text })
+    if (!link) await logExec(q.account_id, "offer_left_out", { ...ref, detail: "The linked offer is not running, so its line was left out." })
+    if (!q.text) {
+      await finish({ status: "failed", error: "The message only carried an offer that is not running." })
+      return
+    }
   }
 
   try {

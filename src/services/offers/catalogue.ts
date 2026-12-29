@@ -121,11 +121,43 @@ export type Reward = FreeItemsReward | MoneyOffReward | SetPriceReward | FreeDel
  */
 export type Matching = "higher_priced_first" | "lower_priced_first"
 
+/**
+ * Who an offer is for (Phase 3). Every audience rule in the list must hold. Checked against the
+ * signed-in customer's own PranaJiva history when the cart is read and again at placement; a guest
+ * never meets one and is asked to sign in, which checkout already does by mobile OTP.
+ * "Genuine" orders follow the one rule OPS uses (crossfriend-ops src/lib/genuine-orders.ts):
+ * paid, not cancelled, not excluded as a test.
+ */
+export type Audience =
+  /** No genuine PranaJiva order and none waiting for payment, on this customer or this mobile. */
+  | { type: "first_order" }
+  /** At least minOrders genuine orders; optional spend and days since the last one (lapsed). */
+  | { type: "returning"; minOrders: number; minSpendPaise?: number | null; minDaysSinceLast?: number | null; maxDaysSinceLast?: number | null }
+  /** Joined through someone's referral and has no genuine PranaJiva order yet (the friend's reward). */
+  | { type: "referred_friend" }
+  /** Has referred at least minFriends people who went on to place a genuine PranaJiva order (the referrer's reward). */
+  | { type: "referrer"; minFriends: number }
+  /** A free sample reached them in the last withinDays days and they have not bought since it arrived. */
+  | { type: "sample_delivered"; withinDays: number }
+  /** Bought one of these products in a genuine order placed between minDays and maxDays ago (refills, reorders). */
+  | ({ type: "bought_product"; minDays: number; maxDays: number } & ProductGroup)
+
+export const AUDIENCE_TYPES: Record<Audience["type"], { label: string; help: string }> = {
+  first_order: { label: "First order", help: "No paid PranaJiva order yet on this account or mobile." },
+  returning: { label: "Returning customer", help: "Paid orders, spend and time since the last order." },
+  referred_friend: { label: "Referred friend", help: "Joined through a referral and has not bought yet." },
+  referrer: { label: "Referrer", help: "Has referred friends who went on to buy." },
+  sample_delivered: { label: "Sample received", help: "A free sample arrived recently and they have not bought since." },
+  bought_product: { label: "Bought a product", help: "Refill or reorder window after buying a product." },
+}
+
 export interface OfferRules {
   conditions: Condition[]
   reward: Reward
   /** Set prices and bundles only. Absent = "higher_priced_first". */
   matching?: Matching
+  /** Phase 3: who the offer is for. Absent or empty = everyone (every Phase 1 and 2 offer). */
+  audience?: Audience[]
 }
 
 export interface FieldSpec {
@@ -270,14 +302,74 @@ function moneyOffProblems(w: any, hasSets: boolean, inTier: boolean): string[] {
   return p
 }
 
+const optNonNegInt = (v: unknown) => v === null || v === undefined || (Number.isInteger(v) && (v as number) >= 0)
+
+function audienceProblems(list: unknown): string[] {
+  if (!Array.isArray(list)) return ["Who the offer is for must be a list."]
+  if (list.length > 4) return ["Use at most 4 audience rules."]
+  const p: string[] = []
+  const seen = new Set<string>()
+  for (const a of list as any[]) {
+    if (!a || !(a.type in AUDIENCE_TYPES)) {
+      p.push(`Unknown audience "${a?.type}".`)
+      continue
+    }
+    const label = AUDIENCE_TYPES[a.type as Audience["type"]].label
+    if (seen.has(a.type)) p.push(`"${label}" is listed twice.`)
+    seen.add(a.type)
+    if (a.type === "returning") {
+      if (!posInt(a.minOrders) || a.minOrders > 100) p.push("Returning customer: paid orders must be a whole number from 1 to 100.")
+      if (!optNonNegInt(a.minSpendPaise)) p.push("Returning customer: minimum spend must be ₹0 or more, or empty.")
+      if (!optNonNegInt(a.minDaysSinceLast) || !optNonNegInt(a.maxDaysSinceLast)) p.push("Returning customer: days since the last order must be whole numbers, or empty.")
+      if (a.minDaysSinceLast != null && a.maxDaysSinceLast != null && a.maxDaysSinceLast <= a.minDaysSinceLast) {
+        p.push("Returning customer: the latest day must be after the earliest day.")
+      }
+    }
+    if (a.type === "referrer" && (!posInt(a.minFriends) || a.minFriends > 50)) p.push("Referrer: friends who bought must be a whole number from 1 to 50.")
+    if (a.type === "sample_delivered" && (!posInt(a.withinDays) || a.withinDays > 365)) p.push("Sample received: days must be a whole number from 1 to 365.")
+    if (a.type === "bought_product") {
+      p.push(...groupProblems(a, "Bought a product"))
+      if (!optNonNegInt(a.minDays) || a.minDays == null || !posInt(a.maxDays) || a.maxDays > 730 || a.maxDays <= a.minDays) {
+        p.push("Bought a product: the window must run from a day (0 or more) to a later day, at most 730.")
+      }
+    }
+  }
+  if (seen.has("first_order") && (seen.has("returning") || seen.has("referrer") || seen.has("bought_product"))) {
+    p.push('"First order" cannot be combined with rules that need an earlier order.')
+  }
+  return p
+}
+
+/** Who the offer is for, in one plain line ("" = everyone). */
+export function describeAudience(list: Audience[] | undefined): string {
+  if (!list?.length) return ""
+  const money = (p: number) => `₹${(p / 100).toLocaleString("en-IN", { maximumFractionDigits: 2 })}`
+  return list
+    .map((a) => {
+      if (a.type === "first_order") return "first orders only"
+      if (a.type === "referred_friend") return "friends joining through a referral"
+      if (a.type === "referrer") return `customers whose referred friends have bought (${a.minFriends}+)`
+      if (a.type === "sample_delivered") return `customers who received a sample in the last ${a.withinDays} days`
+      if (a.type === "bought_product") return `customers who bought the product ${a.minDays}–${a.maxDays} days ago`
+      const parts = [`${a.minOrders}+ paid order${a.minOrders > 1 ? "s" : ""}`]
+      if (a.minSpendPaise) parts.push(`spent ${money(a.minSpendPaise)}+`)
+      if (a.minDaysSinceLast != null) parts.push(`last order ${a.minDaysSinceLast}+ days ago`)
+      if (a.maxDaysSinceLast != null) parts.push(`last order within ${a.maxDaysSinceLast} days`)
+      return `returning customers (${parts.join(", ")})`
+    })
+    .join("; ")
+}
+
 /** Every problem with a rules document, in plain words. Empty = valid. */
 export function validateRules(input: unknown): string[] {
   const problems: string[] = []
   const r = input as Partial<OfferRules> | null
   if (!r || typeof r !== "object") return ["The offer has no rules yet."]
 
-  if (!Array.isArray(r.conditions) || r.conditions.length === 0) {
-    problems.push("Add at least one condition (a product to buy, or a minimum spend).")
+  const hasAudience = Array.isArray(r.audience) && r.audience.length > 0
+  if (r.audience !== undefined) problems.push(...audienceProblems(r.audience))
+  if (!Array.isArray(r.conditions) || (r.conditions.length === 0 && !hasAudience)) {
+    problems.push("Add at least one condition (a product to buy, a minimum spend, or who the offer is for).")
   } else {
     const seen = new Set<string>()
     for (const c of r.conditions as any[]) {

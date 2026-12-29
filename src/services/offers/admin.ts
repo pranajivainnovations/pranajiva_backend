@@ -10,7 +10,9 @@ import {
   type TierReward,
 } from "./catalogue"
 import { displayStatus, evaluateOffers } from "./evaluate"
-import { giftInfo, lineFacts, loadUsage, OfferError } from "./store"
+import { randomInt, randomUUID } from "crypto"
+import { shareLink } from "./links"
+import { CODE_PATTERN, customerFacts, customerPhone, giftInfo, lineFacts, loadUsage, normaliseCode, OfferError } from "./store"
 import { deliveryFor } from "../orders/cart"
 
 /**
@@ -82,6 +84,16 @@ export interface CampaignSettings {
   discountBudgetPaise?: number | null
   /** Whether the public offer page may be indexed by search engines. Off unless chosen. */
   seoIndexable?: boolean
+  /** automatic (default): every eligible cart. code: only carts holding one of its codes or links. */
+  access?: "automatic" | "code"
+  /** Listed in the Google Merchant Center promotions feed while it qualifies. Off unless chosen. */
+  merchantPromotion?: boolean
+}
+
+/** A code-only offer is never indexed: its page would advertise an offer most visitors cannot get. */
+function normalised(s: CampaignSettings): CampaignSettings {
+  const access = s.access === "code" ? "code" : "automatic"
+  return { ...s, access, seoIndexable: access === "code" ? false : s.seoIndexable ?? false, merchantPromotion: s.merchantPromotion === true }
 }
 
 const REF_RE = /^[a-z0-9][a-z0-9-]{1,47}$/
@@ -102,6 +114,7 @@ function checkSettings(s: CampaignSettings): string[] {
   if (end && isNaN(end.getTime())) p.push("The end date is not a date.")
   if (start && end && end <= start) p.push("The offer must end after it starts.")
   if (s.utmCampaign && !/^[a-z0-9_-]{1,64}$/i.test(s.utmCampaign)) p.push("The campaign tag may use letters, numbers, - and _ only.")
+  if (s.access !== undefined && s.access !== "automatic" && s.access !== "code") p.push("Choose who gets the offer: everyone who qualifies, or only people with a code or link.")
   return p
 }
 
@@ -114,13 +127,14 @@ export async function createDraft(input: { actorEmail: string; ref: string; sett
   return inTx(async (c) => {
     const { rows: clash } = await c.query(`SELECT 1 FROM offers.campaigns WHERE ref = $1`, [ref])
     if (clash.length) throw new OfferError("ref_taken", "That link name is already used by another campaign (links are permanent).")
-    const s = input.settings
+    const s = normalised(input.settings)
     const { rows } = await c.query(
       `INSERT INTO offers.campaigns
          (ref, name, title, description, terms, starts_at, ends_at, priority, combinable, require_sign_in, prepaid_only,
           total_limit, per_customer_limit, gift_allocation, show_home, show_listing, show_product, show_cart, show_landing,
-          utm_campaign, est_shipping_paise, draft_rules, created_by, updated_by, discount_budget_paise, seo_indexable)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$23,$24,$25)
+          utm_campaign, est_shipping_paise, draft_rules, created_by, updated_by, discount_budget_paise, seo_indexable,
+          access, merchant_promotion)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$23,$24,$25,$26,$27)
        RETURNING id::text`,
       [
         ref, s.name.trim(), s.title ?? "", s.description ?? "", s.terms ?? "", s.startsAt ?? null, s.endsAt ?? null,
@@ -128,7 +142,7 @@ export async function createDraft(input: { actorEmail: string; ref: string; sett
         s.totalLimit ?? null, s.perCustomerLimit ?? null, s.giftAllocation ?? null,
         s.showHome ?? false, s.showListing ?? true, s.showProduct ?? true, s.showCart ?? true, s.showLanding ?? true,
         s.utmCampaign ?? null, s.estShippingPaise ?? null, JSON.stringify(input.rules ?? emptyRules()), actor,
-        s.discountBudgetPaise ?? null, s.seoIndexable ?? false,
+        s.discountBudgetPaise ?? null, s.seoIndexable ?? false, s.access, s.merchantPromotion,
       ]
     )
     await event(c, rows[0].id, "created", actor)
@@ -152,14 +166,14 @@ export async function saveDraft(input: { actorEmail: string; id: string; setting
     const live = rows[0].status !== "draft"
     /* Limits, dates and combinability change who gets a gift: on a live campaign they need the publish permission. */
     if (live) await requirePermission(actor, "offers.publish", c)
-    const s = input.settings
+    const s = normalised(input.settings)
     await c.query(
       `UPDATE offers.campaigns SET
          name=$2, title=$3, description=$4, terms=$5, starts_at=$6, ends_at=$7, priority=$8, combinable=$9,
          require_sign_in=$10, prepaid_only=$11, total_limit=$12, per_customer_limit=$13, gift_allocation=$14,
          show_home=$15, show_listing=$16, show_product=$17, show_cart=$18, show_landing=$19, utm_campaign=$20,
          est_shipping_paise=$21, draft_rules=$22, updated_by=$23, discount_budget_paise=$24, seo_indexable=$25,
-         updated_at=NOW()
+         access=$26, merchant_promotion=$27, updated_at=NOW()
        WHERE id=$1::uuid`,
       [
         input.id, s.name.trim(), s.title ?? "", s.description ?? "", s.terms ?? "", s.startsAt ?? null, s.endsAt ?? null,
@@ -167,7 +181,7 @@ export async function saveDraft(input: { actorEmail: string; id: string; setting
         s.totalLimit ?? null, s.perCustomerLimit ?? null, s.giftAllocation ?? null,
         s.showHome ?? false, s.showListing ?? true, s.showProduct ?? true, s.showCart ?? true, s.showLanding ?? true,
         s.utmCampaign ?? null, s.estShippingPaise ?? null, JSON.stringify(input.rules ?? {}), actor,
-        s.discountBudgetPaise ?? null, s.seoIndexable ?? false,
+        s.discountBudgetPaise ?? null, s.seoIndexable ?? false, s.access, s.merchantPromotion,
       ]
     )
     await audit(c, actor, "offers.save", { kind: "campaign", id: input.id }, { live })
@@ -637,6 +651,10 @@ export async function simulate(input: {
   paymentMethod?: "cod" | "razorpay" | null
   /** Delivery to test against; defaults to what the shop would charge this cart today. */
   deliveryPaise?: number | null
+  /** A code of this campaign to test with. A code-only campaign without one is tested as if the shopper had one. */
+  code?: string | null
+  /** Test as this customer: their real order history, referrals and samples (read only). */
+  customerId?: string | null
 }) {
   const db = getOrdersDbPool()
   const { rows } = await db.query(`SELECT * FROM offers.campaigns WHERE id = $1::uuid`, [input.id])
@@ -665,8 +683,29 @@ export async function simulate(input: {
     totalLimit: c.total_limit, perCustomerLimit: c.per_customer_limit, giftAllocation: c.gift_allocation,
     discountBudgetPaise: c.discount_budget_paise === null || c.discount_budget_paise === undefined ? null : Number(c.discount_budget_paise),
     versionId: "draft", version: 0, rules: c.draft_rules as OfferRules,
+    access: (c.access === "code" ? "code" : "automatic") as "code" | "automatic",
   }
   const now = new Date()
+  let codeNote: string | null = null
+  const codes = new Map<string, { codeId: string; code: string; channel: string | null }>()
+  if (campaign.access === "code") {
+    const wanted = normaliseCode(input.code)
+    if (wanted) {
+      const { rows: k } = await db.query(
+        `SELECT id::text, code, kind, customer_id, disabled_at FROM offers.codes WHERE code = $1 AND campaign_id = $2::uuid`,
+        [wanted, c.id]
+      )
+      if (!k.length) codeNote = `${wanted} is not a code of this campaign, so the offer does not apply.`
+      else if (k[0].disabled_at) codeNote = `${wanted} is disabled, so the offer does not apply.`
+      else if (k[0].kind === "assigned" && k[0].customer_id !== (input.customerId ?? null)) codeNote = `${wanted} belongs to another customer, so the offer does not apply.`
+      else codes.set(c.id, { codeId: k[0].id, code: k[0].code, channel: null })
+    } else {
+      codes.set(c.id, { codeId: "simulated", code: "SIMULATED", channel: null })
+      codeNote = "Tested as if the shopper has one of this campaign's codes."
+    }
+  }
+  const customerId = input.customerId ? String(input.customerId) : null
+  const customer = customerId ? await customerFacts(db, customerId, await customerPhone(db, customerId)) : null
   const merchandisePaise = cartItems.reduce((s, i) => s + i.qty * i.unitPricePaise, 0)
   const deliveryPaise =
     Number.isInteger(input.deliveryPaise) && (input.deliveryPaise as number) >= 0
@@ -674,9 +713,11 @@ export async function simulate(input: {
       : await deliveryFor("pranajiva", null, cartItems.map((i) => ({ qty: i.qty, unit_price_paise: i.unitPricePaise })))
   const evaluation = evaluateOffers(await lineFacts(db, cartItems), [campaign], {
     now,
-    signedIn: input.signedIn ?? false,
+    signedIn: customerId ? true : input.signedIn ?? false,
     paymentMethod: input.paymentMethod ?? null,
-    usage: await loadUsage(db, [c.id], { customerId: null, phone: null }, now),
+    usage: await loadUsage(db, [c.id], { customerId, phone: customerId ? await customerPhone(db, customerId) : null }, now),
+    codes,
+    customer,
     choices: new Map(),
     gifts: await giftInfo(db, [campaign]),
     deliveryPaise,
@@ -685,6 +726,10 @@ export async function simulate(input: {
   return {
     problems: [],
     evaluation,
+    codeNote,
+    customer: customer
+      ? { paidOrders: customer.orders.length, pendingOrders: customer.pendingOrders, referred: customer.referred, paidFriends: customer.paidFriends, samplesDelivered: customer.samplesDelivered.length }
+      : null,
     merchandisePaise,
     totals: {
       goodsPaise: merchandisePaise,
@@ -701,5 +746,240 @@ export async function simulate(input: {
       linePaise: i.qty * i.unitPricePaise,
       discountPaise: evaluation.lineDiscounts.find((d) => d.lineId === i.id)?.discountPaise ?? 0,
     })),
+  }
+}
+
+/* ── Phase 3: codes and shared links ──────────────────────────────────────────────────────────── */
+
+/** No 0/O, 1/I/L: generated codes are read aloud and typed from Instagram captions. */
+const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+
+export function generateCode(prefix = "", length = 8): string {
+  let out = normaliseCode(prefix).replace(/[^A-Z0-9]/g, "").slice(0, 8)
+  /* At least 4 random characters after any prefix, so a prefix never makes codes guessable. */
+  const target = Math.min(24, Math.max(length, out.length + 4))
+  while (out.length < target) out += CODE_ALPHABET[randomInt(CODE_ALPHABET.length)]
+  return out
+}
+
+export interface NewCodes {
+  actorEmail: string
+  campaignId: string
+  /** public: one reusable code (yours or generated). single_use: a batch, each usable once. assigned: one per customer. */
+  kind: "public" | "single_use" | "assigned"
+  code?: string | null
+  prefix?: string | null
+  count?: number | null
+  customerIds?: string[] | null
+  maxUses?: number | null
+  channel?: string | null
+  label?: string | null
+  startsAt?: string | null
+  endsAt?: string | null
+}
+
+const MAX_BATCH = 500
+
+/** Who may add or switch off codes: anyone for a draft; offers.publish once the campaign has gone live. */
+async function codeActor(c: Q, actorEmail: string, campaignId: string) {
+  const actor = await activeUser(actorEmail)
+  const { rows } = await c.query(`SELECT id::text, status, access, ref, utm_campaign FROM offers.campaigns WHERE id = $1::uuid FOR UPDATE`, [campaignId])
+  const camp = rows[0]
+  if (!camp) throw new OfferError("not_found", "No such campaign.", 404)
+  if (camp.status !== "draft") await requirePermission(actor, "offers.publish", c)
+  return { actor, camp }
+}
+
+export async function createCodes(input: NewCodes): Promise<{ codes: { id: string; code: string; link: string }[] }> {
+  const kind = input.kind
+  if (!["public", "single_use", "assigned"].includes(kind)) throw new OfferError("invalid", "Choose the kind of code.")
+  const channel = input.channel ? String(input.channel).toLowerCase() : null
+  if (channel && !/^[a-z0-9_-]{1,32}$/.test(channel)) throw new OfferError("invalid", "The channel may use lowercase letters, numbers, - and _ only (for example instagram).")
+  const start = input.startsAt ? new Date(input.startsAt) : null
+  const end = input.endsAt ? new Date(input.endsAt) : null
+  if ((start && isNaN(start.getTime())) || (end && isNaN(end.getTime()))) throw new OfferError("invalid", "A code date is not a date.")
+  if (start && end && end <= start) throw new OfferError("invalid", "The code must end after it starts.")
+  const maxUses = input.maxUses === null || input.maxUses === undefined ? null : Number(input.maxUses)
+  if (maxUses !== null && (!Number.isInteger(maxUses) || maxUses < 1)) throw new OfferError("invalid", "Uses per code must be 1 or more, or empty for no limit.")
+
+  return inTx(async (c) => {
+    const { actor, camp } = await codeActor(c, input.actorEmail, input.campaignId)
+    if (camp.status === "ended") throw new OfferError("ended", "This campaign has ended. Create a new one.")
+    if (camp.access !== "code") throw new OfferError("not_code", "Switch the campaign to “Only people with a code or link” and save it first.")
+
+    type Row = { code: string; customerId: string | null; maxUses: number | null }
+    const rows: Row[] = []
+    if (kind === "public") {
+      const custom = normaliseCode(input.code)
+      if (custom && !CODE_PATTERN.test(custom)) throw new OfferError("invalid", "A code is 4–24 letters and numbers (spaces and dashes are ignored).")
+      rows.push({ code: custom || generateCode(input.prefix ?? "", 8), customerId: null, maxUses })
+    } else if (kind === "single_use") {
+      const n = Number(input.count)
+      if (!Number.isInteger(n) || n < 1 || n > MAX_BATCH) throw new OfferError("invalid", `Make between 1 and ${MAX_BATCH} single-use codes at a time.`)
+      for (let i = 0; i < n; i++) rows.push({ code: generateCode(input.prefix ?? "", 10), customerId: null, maxUses: 1 })
+    } else {
+      const ids = Array.from(new Set((input.customerIds ?? []).map((x) => String(x).trim()).filter(Boolean)))
+      if (!ids.length || ids.length > MAX_BATCH) throw new OfferError("invalid", `Choose between 1 and ${MAX_BATCH} customers.`)
+      /* Read only: the Customers module stays as it is; codes just point at customer ids. */
+      const { rows: found } = await c.query(`SELECT id FROM customer WHERE id = ANY($1::text[]) AND deleted_at IS NULL`, [ids])
+      const known = new Set(found.map((r) => r.id))
+      const missing = ids.filter((x) => !known.has(x))
+      if (missing.length) throw new OfferError("invalid", `${missing.length} of the chosen customers could not be found. Nothing was created.`)
+      for (const id of ids) rows.push({ code: generateCode(input.prefix ?? "", 10), customerId: id, maxUses: maxUses ?? 1 })
+    }
+
+    const batchId = rows.length > 1 ? randomUUID() : null
+    const out: { id: string; code: string; link: string }[] = []
+    for (const r of rows) {
+      let code = r.code
+      for (let attempt = 0; ; attempt++) {
+        const { rows: ins } = await c.query(
+          `INSERT INTO offers.codes (campaign_id, code, kind, customer_id, max_uses, channel, label, batch_id, starts_at, ends_at, created_by)
+           VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8::uuid, $9, $10, $11)
+           ON CONFLICT (code) DO NOTHING RETURNING id::text`,
+          [camp.id, code, kind, r.customerId, r.maxUses, channel, input.label ?? null, batchId, start, end, actor]
+        )
+        if (ins.length) {
+          out.push({ id: ins[0].id, code, link: shareLink(code, { channel, utmCampaign: camp.utm_campaign || camp.ref }) })
+          break
+        }
+        if (kind === "public" && normaliseCode(input.code)) throw new OfferError("code_taken", `${code} is already used. Choose another code.`)
+        if (attempt > 5) throw new OfferError("invalid", "Could not make unique codes. Try a shorter prefix.")
+        code = generateCode(input.prefix ?? "", 10)
+      }
+    }
+    await audit(c, actor, "offers.codes_create", { kind: "campaign", id: camp.id }, { kind, count: out.length, channel, batchId })
+    await event(c, camp.id, "codes_created", actor, `${out.length} ${kind.replace("_", "-")} code${out.length === 1 ? "" : "s"}${channel ? ` for ${channel}` : ""}`)
+    return { codes: out }
+  })
+}
+
+/** Switches a code (or a whole batch) off for good. Carts holding it lose the offer on their next read. */
+export async function disableCodes(input: { actorEmail: string; campaignId: string; codeIds?: string[]; batchId?: string | null }): Promise<{ disabled: number }> {
+  return inTx(async (c) => {
+    const { actor, camp } = await codeActor(c, input.actorEmail, input.campaignId)
+    const ids = (input.codeIds ?? []).filter(Boolean)
+    if (!ids.length && !input.batchId) throw new OfferError("invalid", "Choose the codes to switch off.")
+    const { rowCount } = await c.query(
+      `UPDATE offers.codes SET disabled_at = NOW(), disabled_by = $4
+        WHERE campaign_id = $1::uuid AND disabled_at IS NULL
+          AND (id::text = ANY($2::text[]) OR ($3::uuid IS NOT NULL AND batch_id = $3::uuid))`,
+      [camp.id, ids, input.batchId ?? null, actor]
+    )
+    await audit(c, actor, "offers.codes_disable", { kind: "campaign", id: camp.id }, { count: rowCount ?? 0, batchId: input.batchId ?? null })
+    await event(c, camp.id, "codes_disabled", actor, `${rowCount ?? 0} code${rowCount === 1 ? "" : "s"} switched off`)
+    return { disabled: rowCount ?? 0 }
+  })
+}
+
+/** Codes of a campaign with their uses, newest first, for the Codes & links tab. */
+export async function listCodes(campaignId: string, db: Q = getOrdersDbPool(), now = new Date()) {
+  const { rows: camp } = await db.query(`SELECT ref, utm_campaign FROM offers.campaigns WHERE id = $1::uuid`, [campaignId])
+  if (!camp.length) throw new OfferError("not_found", "No such campaign.", 404)
+  const { rows } = await db.query(
+    `SELECT k.id::text, k.code, k.kind, k.customer_id, k.max_uses, k.channel, k.label, k.batch_id::text,
+            k.starts_at, k.ends_at, k.disabled_at, k.created_by, k.created_at,
+            NULLIF(trim(concat_ws(' ', cu.first_name, cu.last_name)), '') AS customer_name,
+            count(r.id) FILTER (WHERE r.status = 'confirmed')::int AS orders,
+            count(r.id) FILTER (WHERE r.status = 'held' AND r.expires_at > $2)::int AS pending,
+            COALESCE(sum(r.discount_paise) FILTER (WHERE r.status = 'confirmed'), 0)::bigint AS discount
+       FROM offers.codes k
+       LEFT JOIN customer cu ON cu.id = k.customer_id
+       LEFT JOIN offers.redemptions r ON r.code_id = k.id
+      WHERE k.campaign_id = $1::uuid
+      GROUP BY k.id, cu.first_name, cu.last_name
+      ORDER BY k.created_at DESC, k.code
+      LIMIT 2000`,
+    [campaignId, now]
+  )
+  const tag = camp[0].utm_campaign || camp[0].ref
+  return rows.map((r) => ({
+    id: r.id,
+    code: r.code,
+    kind: r.kind as "public" | "single_use" | "assigned",
+    customerId: r.customer_id,
+    customerName: r.customer_name,
+    maxUses: r.max_uses === null ? null : Number(r.max_uses),
+    channel: r.channel,
+    label: r.label,
+    batchId: r.batch_id,
+    startsAt: r.starts_at,
+    endsAt: r.ends_at,
+    disabledAt: r.disabled_at,
+    createdBy: r.created_by,
+    createdAt: r.created_at,
+    orders: r.orders,
+    pending: r.pending,
+    discountPaise: Number(r.discount),
+    link: shareLink(r.code, { channel: r.channel, utmCampaign: tag }),
+  }))
+}
+
+/**
+ * Uses by code and by channel, with new vs returning buyers. A buyer is new when they had no genuine
+ * PranaJiva order (same rule as the Customers tab) before this one, matched by account or mobile.
+ * Offer cost = discount + free items at cost + delivery waived; profit only where every cost is known.
+ */
+export async function codeReport(campaignId: string, db: Q = getOrdersDbPool()) {
+  const { rows } = await db.query(
+    `WITH used AS (
+       SELECT r.code_id, k.code, COALESCE(r.channel, 'direct') AS channel, o.id AS order_id, o.created_at, o.customer_id,
+              right(regexp_replace(COALESCE(o.address->>'phone', ''), '\\D', '', 'g'), 10) AS phone,
+              (o.subtotal_paise - o.discount_paise) AS revenue, r.discount_paise, r.gift_cost_paise, r.gift_units,
+              r.delivery_waived_paise
+         FROM offers.redemptions r
+         JOIN orders.orders o ON o.id = r.order_id
+         LEFT JOIN offers.codes k ON k.id = r.code_id
+        WHERE r.campaign_id = $1::uuid AND r.status = 'confirmed'
+     ), judged AS (
+       SELECT u.*,
+              NOT EXISTS (
+                SELECT 1 FROM orders.orders p
+                 WHERE p.brand = 'pranajiva' AND p.id <> u.order_id AND p.created_at < u.created_at
+                   AND p.payment_status = 'paid' AND p.status <> 'cancelled'
+                   AND NOT EXISTS (SELECT 1 FROM seo.order_exclusions e WHERE e.order_id = p.id AND e.restored_at IS NULL)
+                   AND (p.customer_id = u.customer_id
+                        OR (length(u.phone) = 10 AND right(regexp_replace(COALESCE(p.address->>'phone', ''), '\\D', '', 'g'), 10) = u.phone))
+              ) AS is_new,
+              (SELECT sum(i.qty * (pranajiva.estimate_unit_cost(i.ref_id)->>'totalPaise')::bigint)
+                 FROM orders.order_items i WHERE i.order_id = u.order_id AND i.kind = 'catalogue') AS goods_cost,
+              (SELECT bool_and(pranajiva.estimate_unit_cost(i.ref_id)->>'totalPaise' IS NOT NULL)
+                 FROM orders.order_items i WHERE i.order_id = u.order_id AND i.kind = 'catalogue') AS goods_cost_known
+         FROM used u
+     )
+     SELECT code, channel, GROUPING(code)::int AS g_code, GROUPING(channel)::int AS g_channel, count(*)::int AS orders,
+            count(*) FILTER (WHERE is_new)::int AS new_buyers,
+            sum(revenue)::bigint AS revenue, sum(discount_paise)::bigint AS discount,
+            sum(delivery_waived_paise)::bigint AS delivery_waived,
+            sum(gift_cost_paise)::bigint AS gift_cost,
+            bool_and(gift_cost_paise IS NOT NULL OR COALESCE(gift_units, 0) = 0) AS gift_cost_known,
+            sum(goods_cost)::bigint AS goods_cost, bool_and(COALESCE(goods_cost_known, false)) AS goods_cost_known
+       FROM judged
+      GROUP BY GROUPING SETS ((code, channel), (channel), ())
+      ORDER BY code NULLS FIRST, channel NULLS FIRST`,
+    [campaignId]
+  )
+  const shape = (r: any) => {
+    const orders = Number(r.orders)
+    const newBuyers = Number(r.new_buyers)
+    const giftKnown = r.gift_cost_known !== false
+    const offerCost = Number(r.discount ?? 0) + Number(r.delivery_waived ?? 0) + (giftKnown ? Number(r.gift_cost ?? 0) : 0)
+    const costsKnown = giftKnown && r.goods_cost_known === true
+    return {
+      orders,
+      newBuyers,
+      returningBuyers: orders - newBuyers,
+      revenuePaise: Number(r.revenue ?? 0),
+      discountPaise: Number(r.discount ?? 0),
+      offerCostPaise: giftKnown ? offerCost : null,
+      costPerNewBuyerPaise: giftKnown && newBuyers > 0 ? Math.round(offerCost / newBuyers) : null,
+      /* Revenue after discount, less goods at cost, free items at cost and delivery waived. */
+      profitPaise: costsKnown ? Number(r.revenue ?? 0) - Number(r.goods_cost ?? 0) - Number(r.gift_cost ?? 0) - Number(r.delivery_waived ?? 0) : null,
+    }
+  }
+  return {
+    total: shape(rows.find((r) => r.g_code === 1 && r.g_channel === 1) ?? { orders: 0, new_buyers: 0 }),
+    byChannel: rows.filter((r) => r.g_code === 1 && r.g_channel === 0).map((r) => ({ channel: r.channel, ...shape(r) })),
+    byCode: rows.filter((r) => r.g_code === 0).map((r) => ({ code: r.code ?? "—", channel: r.channel, ...shape(r) })),
   }
 }

@@ -1,11 +1,15 @@
 import { getOrdersDbPool } from "../orders/db"
 import { variantThumbnails } from "../orders/variant-image"
-import { describeReward, giftVariantIds, type OfferRules } from "./catalogue"
+import { describeAudience, describeReward, giftVariantIds, type OfferRules } from "./catalogue"
+import { offerPageLink, shareLink } from "./links"
 import {
+  displayStatus,
   evaluateOffers,
   type AppliedOffer,
   type CampaignForEval,
   type CartLineFacts,
+  type CodeState,
+  type CustomerFacts,
   type Evaluation,
   type GiftInfo,
   type Usage,
@@ -66,17 +70,18 @@ function campaignFrom(r: any): CampaignForEval {
     versionId: r.version_id,
     version: Number(r.version),
     rules: r.rules as OfferRules,
+    access: r.access === "code" ? "code" : "automatic",
   }
 }
 
 const CAMPAIGN_COLUMNS = `
   c.id::text, c.ref, c.name, c.title, c.description, c.terms, c.status, c.starts_at, c.ends_at,
   c.priority, c.combinable, c.require_sign_in, c.prepaid_only, c.total_limit, c.per_customer_limit,
-  c.gift_allocation, c.discount_budget_paise, c.seo_indexable, c.show_home, c.show_listing, c.show_product, c.show_cart, c.show_landing,
+  c.gift_allocation, c.discount_budget_paise, c.seo_indexable, c.access, c.merchant_promotion, c.show_home, c.show_listing, c.show_product, c.show_cart, c.show_landing,
   v.id::text AS version_id, v.version, v.rules`
 
 /** Live campaigns whose dates include now. Paused, ended and draft never reach the engine. */
-export async function loadLiveCampaigns(db: Q = getOrdersDbPool(), now = new Date()): Promise<(CampaignForEval & { show: Record<string, boolean>; seoIndexable: boolean })[]> {
+export async function loadLiveCampaigns(db: Q = getOrdersDbPool(), now = new Date()): Promise<(CampaignForEval & { show: Record<string, boolean>; seoIndexable: boolean; merchantPromotion: boolean })[]> {
   const { rows } = await db.query(
     `SELECT ${CAMPAIGN_COLUMNS}
        FROM offers.campaigns c JOIN offers.campaign_versions v ON v.id = c.live_version_id
@@ -87,6 +92,7 @@ export async function loadLiveCampaigns(db: Q = getOrdersDbPool(), now = new Dat
   return rows.map((r) => ({
     ...campaignFrom(r),
     seoIndexable: r.seo_indexable === true,
+    merchantPromotion: r.merchant_promotion === true,
     show: { home: r.show_home, listing: r.show_listing, product: r.show_product, cart: r.show_cart, landing: r.show_landing },
   }))
 }
@@ -226,7 +232,12 @@ export async function offersForCart(input: CartOfferInput, db: Q = getOrdersDbPo
     const usage = await loadUsage(db, campaigns.map((c) => c.id), { customerId: input.customerId, phone: input.phone ?? null }, now)
     const gifts = await giftInfo(db, campaigns)
     const choices = await cartChoices(db, input.cartId)
-    return evaluateOffers(lines, campaigns, {
+    const phone = input.phone ?? (input.customerId ? await customerPhone(db, input.customerId) : null)
+    const held = await cartCodes(db, input.cartId, campaigns, { customerId: input.customerId }, now)
+    const needFacts = Boolean(input.customerId) && campaigns.some((c) => c.rules.audience?.length && (c.access !== "code" || held.valid.has(c.id)))
+    /* A failed read only costs the audience offers ("could not check"), never the other offers. */
+    const customer = needFacts ? await customerFacts(db, input.customerId!, phone).catch(() => null) : null
+    const ev = evaluateOffers(lines, campaigns, {
       now,
       signedIn: Boolean(input.customerId),
       paymentMethod: input.paymentMethod ?? null,
@@ -234,7 +245,10 @@ export async function offersForCart(input: CartOfferInput, db: Q = getOrdersDbPo
       choices,
       gifts,
       deliveryPaise: input.deliveryPaise ?? 0,
+      codes: held.valid,
+      customer,
     })
+    return held.states.length ? { ...ev, codes: codeStates(held.states, ev) } : ev
   } catch (error) {
     console.error(`[offers] evaluation failed for cart ${input.cartId}: ${error instanceof Error ? error.message : String(error)}`)
     return EMPTY
@@ -279,6 +293,298 @@ export async function setGiftChoice(cartId: string, campaignId: string, variantI
     `INSERT INTO offers.cart_choices (cart_id, campaign_id, variant_id) VALUES ($1::uuid, $2::uuid, $3)
      ON CONFLICT (cart_id, campaign_id) DO UPDATE SET variant_id = EXCLUDED.variant_id, updated_at = NOW()`,
     [cartId, campaignId, variantId]
+  )
+}
+
+/* ───────────────────────────── Phase 3: codes, links and customer facts ───────────────────────────── */
+
+/** Codes are stored upper-case without spaces or dashes, so "glow-10 " and "GLOW10" are one code. */
+export function normaliseCode(raw: unknown): string {
+  return String(raw ?? "").toUpperCase().replace(/[\s-]+/g, "")
+}
+export const CODE_PATTERN = /^[A-Z0-9]{4,24}$/
+
+/** Ten-digit mobile, the same rule placement uses. */
+function tenDigits(raw: unknown): string | null {
+  const d = String(raw ?? "").replace(/\D/g, "")
+  return d.length >= 10 ? d.slice(-10) : null
+}
+
+export async function customerPhone(db: Q, customerId: string): Promise<string | null> {
+  try {
+    const { rows } = await db.query(`SELECT phone FROM customer WHERE id = $1`, [customerId])
+    return tenDigits(rows[0]?.phone)
+  } catch {
+    return null
+  }
+}
+
+interface HeldCode {
+  codeId: string
+  code: string
+  campaignId: string
+  title: string | null
+  channel: string | null
+  /** Why it cannot be used right now; null = usable. */
+  problem: string | null
+  waiting: boolean
+}
+
+/**
+ * The codes a cart holds, checked against their campaign and their own limits. Pure read. A code that
+ * cannot be used never blocks the cart: it is reported with the reason and the cart carries on.
+ */
+export async function cartCodes(
+  db: Q,
+  cartId: string,
+  campaigns: CampaignForEval[],
+  who: { customerId: string | null },
+  now = new Date()
+): Promise<{ valid: Map<string, { codeId: string; code: string; channel: string | null }>; states: HeldCode[] }> {
+  const valid = new Map<string, { codeId: string; code: string; channel: string | null }>()
+  let rows: any[] = []
+  try {
+    ;({ rows } = await db.query(
+      `SELECT k.id::text AS code_id, k.code, k.kind, k.customer_id, k.max_uses, k.starts_at, k.ends_at, k.disabled_at,
+              k.campaign_id::text AS campaign_id, cc.channel, COALESCE(c.title, c.name) AS title,
+              (SELECT count(*) FROM offers.redemptions r
+                WHERE r.code_id = k.id AND (r.status = 'confirmed' OR (r.status = 'held' AND r.expires_at > $2)))::int AS used
+         FROM offers.cart_codes cc
+         JOIN offers.codes k ON k.id = cc.code_id
+         JOIN offers.campaigns c ON c.id = k.campaign_id
+        WHERE cc.cart_id = $1::uuid
+        ORDER BY cc.applied_at`,
+      [cartId, now]
+    ))
+  } catch {
+    /* Before the Phase 3 migration, or a read failure: no codes, exactly the cart as it was. */
+    return { valid, states: [] }
+  }
+  const live = new Map(campaigns.map((c) => [c.id, c]))
+  const states: HeldCode[] = []
+  for (const r of rows) {
+    const c = live.get(r.campaign_id)
+    let problem: string | null = null
+    let waiting = false
+    if (r.disabled_at) problem = "This code is no longer active."
+    else if (!c || c.access !== "code") problem = "This offer is not running right now."
+    else if (r.starts_at && now < new Date(r.starts_at)) problem = "This code is not active yet."
+    else if (r.ends_at && now >= new Date(r.ends_at)) problem = "This code has expired."
+    else if (r.max_uses !== null && r.used >= Number(r.max_uses)) problem = "This code has already been used."
+    else if (r.kind === "assigned" && !who.customerId) {
+      problem = "Sign in at checkout to use this code."
+      waiting = true
+    } else if (r.kind === "assigned" && r.customer_id !== who.customerId) problem = "This code belongs to another account."
+    else if (valid.has(r.campaign_id)) problem = "Another code for this offer is already applied."
+    if (!problem) valid.set(r.campaign_id, { codeId: r.code_id, code: r.code, channel: r.channel ?? null })
+    states.push({ codeId: r.code_id, code: r.code, campaignId: r.campaign_id, title: r.title ?? null, channel: r.channel ?? null, problem, waiting })
+  }
+  return { valid, states }
+}
+
+/** What each held code did on this cart, for the bag and checkout. */
+function codeStates(held: HeldCode[], ev: Evaluation): CodeState[] {
+  return held.map((h) => {
+    if (h.problem) return { code: h.code, campaignId: h.campaignId, title: h.title, status: h.waiting ? "waiting" : "inactive", message: h.problem }
+    if (ev.applied.some((a) => a.codeId === h.codeId)) return { code: h.code, campaignId: h.campaignId, title: h.title, status: "applied", message: "Applied." }
+    const skipped = ev.skipped.find((x) => x.campaignId === h.campaignId)
+    if (skipped) return { code: h.code, campaignId: h.campaignId, title: h.title, status: "inactive", message: skipped.reason }
+    const near = ev.near.find((x) => x.campaignId === h.campaignId)
+    if (near) return { code: h.code, campaignId: h.campaignId, title: h.title, status: "waiting", message: near.message }
+    return { code: h.code, campaignId: h.campaignId, title: h.title, status: "waiting", message: "Add the qualifying items to use this code." }
+  })
+}
+
+/* The genuine-order rule, identical to crossfriend-ops src/lib/genuine-orders.ts (GENUINE_ORDER_SQL). */
+const IS_TEST_ORDER = `EXISTS (SELECT 1 FROM seo.order_exclusions e WHERE e.order_id = o.id AND e.restored_at IS NULL)`
+const GENUINE_ORDER = `(o.payment_status = 'paid' AND o.status <> 'cancelled' AND NOT ${IS_TEST_ORDER})`
+const PENDING_ORDER = `(o.payment_status <> 'paid' AND o.status <> 'cancelled' AND NOT ${IS_TEST_ORDER})`
+
+/**
+ * The signed-in customer's own PranaJiva history for audience rules: read-only, from the same tables
+ * the Customers module reads (orders, referrals, sample requests). Matched by customer id or by the
+ * ten-digit mobile, so a second account on the same mobile is still recognised.
+ */
+export async function customerFacts(db: Q, customerId: string, phone: string | null): Promise<CustomerFacts> {
+  const mine = `(o.customer_id = $1 OR ($2::text IS NOT NULL AND right(regexp_replace(COALESCE(o.address->>'phone', ''), '\\D', '', 'g'), 10) = $2))`
+  const { rows: orders } = await db.query(
+    `SELECT o.id::text, o.created_at, o.payable_paise,
+            CASE WHEN ${GENUINE_ORDER} THEN 'genuine' WHEN ${PENDING_ORDER} THEN 'pending' ELSE 'other' END AS kind
+       FROM orders.orders o
+      WHERE o.brand = 'pranajiva' AND ${mine}
+      ORDER BY o.created_at`,
+    [customerId, phone]
+  )
+  const genuine = orders.filter((o) => o.kind === "genuine")
+  const { rows: items } = genuine.length
+    ? await db.query(
+        `SELECT oi.order_id::text, oi.ref_id FROM orders.order_items oi WHERE oi.order_id = ANY($1::uuid[]) AND oi.kind = 'catalogue'`,
+        [genuine.map((o) => o.id)]
+      )
+    : { rows: [] as any[] }
+  const facts = await lineFacts(db, items.map((i, n) => ({ id: String(n), kind: "catalogue", refId: i.ref_id, qty: 1, unitPricePaise: 0 })))
+  const byVariant = new Map(facts.map((f) => [f.variantId, f]))
+
+  let referred = false
+  let paidFriends = 0
+  try {
+    const { rows } = await db.query(
+      `SELECT EXISTS (SELECT 1 FROM wallet.referrals WHERE customer_id = $1 AND brand = 'pranajiva') AS referred,
+              (SELECT count(DISTINCT r.customer_id) FROM wallet.referrals r
+                WHERE r.referred_by_customer_id = $1 AND r.brand = 'pranajiva'
+                  AND EXISTS (SELECT 1 FROM orders.orders o WHERE o.customer_id = r.customer_id AND o.brand = 'pranajiva' AND ${GENUINE_ORDER}))::int AS friends`,
+      [customerId]
+    )
+    referred = rows[0]?.referred === true
+    paidFriends = Number(rows[0]?.friends ?? 0)
+  } catch {
+    /* No wallet schema: no referral facts. */
+  }
+
+  let samplesDelivered: Date[] = []
+  try {
+    const { rows } = await db.query(
+      `SELECT delivered_at FROM support.sample_requests
+        WHERE brand = 'pranajiva' AND delivered_at IS NOT NULL AND cancelled_at IS NULL
+          AND (customer_id = $1 OR ($2::text IS NOT NULL AND right(regexp_replace(COALESCE(phone, ''), '\\D', '', 'g'), 10) = $2))`,
+      [customerId, phone]
+    )
+    samplesDelivered = rows.map((r) => new Date(r.delivered_at))
+  } catch {
+    /* No samples schema: none delivered. */
+  }
+
+  return {
+    orders: genuine.map((o) => ({
+      placedAt: new Date(o.created_at),
+      payablePaise: Number(o.payable_paise),
+      items: items
+        .filter((i) => i.order_id === o.id)
+        .map((i) => {
+          const f = byVariant.get(i.ref_id)
+          return { variantId: i.ref_id, productHandle: f?.productHandle ?? null, pillarIds: f?.pillarIds ?? [], subgroupIds: f?.subgroupIds ?? [] }
+        }),
+    })),
+    pendingOrders: orders.filter((o) => o.kind === "pending").length,
+    referred,
+    paidFriends,
+    samplesDelivered,
+  }
+}
+
+/* Failed code attempts, per cart and per visitor: at most 10 an hour each. In memory: the backend is one
+   process, and a restart forgetting the count only ever lets a shopper try again sooner. */
+const ATTEMPTS = new Map<string, number[]>()
+const ATTEMPT_LIMIT = 10
+const ATTEMPT_WINDOW_MS = 3_600_000
+function tooManyAttempts(keys: string[], now: number): boolean {
+  return keys.some((k) => (ATTEMPTS.get(k) ?? []).filter((t) => now - t < ATTEMPT_WINDOW_MS).length >= ATTEMPT_LIMIT)
+}
+function noteFailure(keys: string[], now: number): void {
+  for (const k of keys) {
+    const list = (ATTEMPTS.get(k) ?? []).filter((t) => now - t < ATTEMPT_WINDOW_MS)
+    list.push(now)
+    ATTEMPTS.set(k, list)
+  }
+  if (ATTEMPTS.size > 50_000) ATTEMPTS.clear()
+}
+export function resetCodeAttempts(): void {
+  ATTEMPTS.clear()
+}
+
+const SAME_ANSWER = "That code is not valid."
+const CHANNEL_PATTERN = /^[a-z0-9_-]{1,32}$/
+
+/**
+ * Put a code on a cart (typed in the bag, or from a shared /o/CODE link). Only checks that the code
+ * exists for a running code-only offer; whether it gives anything is the engine's answer on the next
+ * cart read. A wrong, ended or someone else's code gets the same plain answer, so codes cannot be
+ * probed, and failures are rate-limited.
+ */
+export async function applyCode(input: {
+  cartId: string
+  brand: string
+  code: unknown
+  source: "typed" | "link"
+  channel?: unknown
+  visitor?: string | null
+  now?: Date
+}, db: Q = getOrdersDbPool()): Promise<{ code: string }> {
+  const now = input.now ?? new Date()
+  const keys = [`cart:${input.cartId}`, ...(input.visitor ? [`v:${input.visitor}`] : [])]
+  if (input.brand !== "pranajiva") throw new OfferError("bad_code", SAME_ANSWER)
+  if (tooManyAttempts(keys, now.getTime())) throw new OfferError("too_many_codes", "Too many attempts. Please try again in an hour.", 429)
+  const code = normaliseCode(input.code)
+  const fail = () => {
+    noteFailure(keys, now.getTime())
+    return new OfferError("bad_code", SAME_ANSWER)
+  }
+  if (!CODE_PATTERN.test(code)) throw fail()
+  if (!(await switchOn("offers", db))) throw fail()
+  const { rows } = await db.query(
+    `SELECT k.id::text, k.disabled_at, k.starts_at, k.ends_at, c.status, c.access, c.starts_at AS c_starts, c.ends_at AS c_ends
+       FROM offers.codes k JOIN offers.campaigns c ON c.id = k.campaign_id
+      WHERE k.code = $1 AND c.brand = 'pranajiva'`,
+    [code]
+  )
+  const k = rows[0]
+  const running = k && !k.disabled_at && k.status === "live" && k.access === "code" &&
+    (!k.ends_at || now < new Date(k.ends_at)) && (!k.c_ends || now < new Date(k.c_ends))
+  if (!running) throw fail()
+  const { rows: count } = await db.query(`SELECT count(*)::int AS n FROM offers.cart_codes WHERE cart_id = $1::uuid`, [input.cartId])
+  if (Number(count[0]?.n) >= 5) throw new OfferError("too_many_codes", "A cart can hold up to 5 codes. Remove one first.")
+  const channel = typeof input.channel === "string" && CHANNEL_PATTERN.test(input.channel.toLowerCase()) ? input.channel.toLowerCase() : null
+  await db.query(
+    `INSERT INTO offers.cart_codes (cart_id, code_id, source, channel) VALUES ($1::uuid, $2::uuid, $3, $4)
+     ON CONFLICT (cart_id, code_id) DO UPDATE SET channel = COALESCE(offers.cart_codes.channel, EXCLUDED.channel)`,
+    [input.cartId, k.id, input.source, channel]
+  )
+  return { code }
+}
+
+export async function removeCode(cartId: string, code: unknown, db: Q = getOrdersDbPool()): Promise<void> {
+  await db.query(
+    `DELETE FROM offers.cart_codes cc USING offers.codes k
+      WHERE cc.cart_id = $1::uuid AND cc.code_id = k.id AND k.code = $2`,
+    [cartId, normaliseCode(code)]
+  )
+}
+
+/**
+ * Where a shared /o/CODE link should land. Says nothing about whether the code exists beyond the
+ * landing page: an unknown code lands on /offers like any other. The storefront attaches the code to
+ * the cart itself (POST /store/cart/codes), so this needs no cart.
+ */
+export async function linkTarget(code: unknown, db: Q = getOrdersDbPool(), now = new Date()): Promise<{ path: string }> {
+  const clean = normaliseCode(code)
+  if (!CODE_PATTERN.test(clean)) return { path: "/offers" }
+  try {
+    const { rows } = await db.query(
+      `SELECT v.rules FROM offers.codes k
+         JOIN offers.campaigns c ON c.id = k.campaign_id
+         JOIN offers.campaign_versions v ON v.id = c.live_version_id
+        WHERE k.code = $1 AND k.disabled_at IS NULL AND c.status = 'live' AND c.access = 'code'
+          AND (c.ends_at IS NULL OR c.ends_at > $2) AND (k.ends_at IS NULL OR k.ends_at > $2)`,
+      [clean, now]
+    )
+    if (!rows.length) return { path: "/offers" }
+    const rules = rows[0].rules as OfferRules
+    const product = rules.conditions.find((x) => x.type === "product_in_cart") as any
+    const bundle = rules.conditions.find((x) => x.type === "bundle") as any
+    const handles = await handlesFor(db, product ? [product] : bundle ? bundle.slots : [])
+    return { path: handles.length === 1 ? `/shop/${handles[0]}` : "/shop" }
+  } catch {
+    return { path: "/offers" }
+  }
+}
+
+/** On sign-in, a guest cart's codes move with its lines into the customer's cart. */
+export async function moveCartCodes(c: Q, fromCartId: string, toCartId: string): Promise<void> {
+  await c.query(
+    `INSERT INTO offers.cart_codes (cart_id, code_id, source, channel, applied_at)
+     SELECT $2::uuid, code_id, source, channel, applied_at FROM offers.cart_codes WHERE cart_id = $1::uuid
+     ON CONFLICT (cart_id, code_id) DO NOTHING`,
+    [fromCartId, toCartId]
   )
 }
 
@@ -342,12 +648,32 @@ export async function reserveRedemptions(
     // Held and confirmed money both count, so retries, failed payments and races never overspend.
     if (c.discount_budget_paise !== null && a.discountPaise > 0 && (usage.discountPaise ?? 0) + a.discountPaise > Number(c.discount_budget_paise)) return null
 
+    // Phase 3: the code is rechecked under the campaign lock (held above), so a single-use code can
+    // never be redeemed twice, even by two carts paying at the same moment.
+    let channel: string | null = null
+    if (a.codeId) {
+      const { rows: k } = await client.query(
+        `SELECT k.kind, k.customer_id, k.max_uses, k.starts_at, k.ends_at, k.disabled_at,
+                (SELECT count(*) FROM offers.redemptions r
+                  WHERE r.code_id = k.id AND (r.status = 'confirmed' OR (r.status = 'held' AND r.expires_at > $2)))::int AS used
+           FROM offers.codes k WHERE k.id = $1::uuid AND k.campaign_id = $3::uuid`,
+        [a.codeId, input.now, a.campaignId]
+      )
+      const code = k[0]
+      if (!code || code.disabled_at) return null
+      if (code.starts_at && input.now < new Date(code.starts_at)) return null
+      if (code.ends_at && input.now >= new Date(code.ends_at)) return null
+      if (code.max_uses !== null && code.used + 1 > Number(code.max_uses)) return null
+      if (code.kind === "assigned" && code.customer_id !== input.customerId) return null
+      channel = a.channel ?? null
+    }
+
     const held = input.paymentMethod === "razorpay"
     const { rows: ins } = await client.query(
       `INSERT INTO offers.redemptions
          (campaign_id, version_id, order_id, customer_id, phone, status, expires_at, applications,
-          gift_units, gift_list_paise, discount_paise, delivery_waived_paise, snapshot)
-       VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+          gift_units, gift_list_paise, discount_paise, delivery_waived_paise, snapshot${a.codeId ? ", code_id, channel" : ""})
+       VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13${a.codeId ? ", $14::uuid, $15" : ""})
        RETURNING id::text`,
       [
         a.campaignId, a.versionId, input.orderId, input.customerId, input.phone,
@@ -355,6 +681,7 @@ export async function reserveRedemptions(
         held ? new Date(input.now.getTime() + hold * 60_000) : null,
         a.applications, units, a.giftListPaise, a.discountPaise, a.deliveryWaivedPaise ?? 0,
         JSON.stringify(a),
+        ...(a.codeId ? [a.codeId, channel] : []),
       ]
     )
     ids.set(a.campaignId, ins[0].id)
@@ -416,6 +743,8 @@ export async function publicOffers(db: Q = getOrdersDbPool(), now = new Date()) 
   const gifts = await giftInfo(db, campaigns)
   const out = []
   for (const c of campaigns) {
+    // Code-only offers are private: never listed, never badged, never given a public page.
+    if (c.access === "code") continue
     const u = usage.get(c.id)!
     if (c.totalLimit !== null && u.redemptions >= c.totalLimit) continue
     if (c.giftAllocation !== null && u.giftUnits >= c.giftAllocation) continue
@@ -439,6 +768,10 @@ export async function publicOffers(db: Q = getOrdersDbPool(), now = new Date()) 
       endsAt: c.endsAt?.toISOString() ?? null,
       show: c.show,
       indexable: c.seoIndexable,
+      /** Who it is for, in plain words ("first orders only"); "" = everyone. */
+      audience: describeAudience(c.rules.audience),
+      /** The same, as rule types ("first_order", "referred_friend", …), for the shop to decide where to mention it. */
+      audienceTypes: (c.rules.audience ?? []).map((a) => a.type),
       qualifying: product
         ? { variantIds: product.variantIds ?? [], productHandles: product.productHandles ?? [], pillarIds: product.pillarIds ?? [], subgroupIds: product.subgroupIds ?? [], minQty: product.minQty }
         : null,
@@ -485,5 +818,39 @@ export async function publicOfferByRef(ref: string, db: Q = getOrdersDbPool(), n
   return {
     state: (r.starts_at && new Date(r.starts_at) > now ? "upcoming" : "ended") as "upcoming" | "ended",
     offer: { ref: r.ref, title: r.title || r.name },
+  }
+}
+
+/**
+ * The link an Instagram DM may carry for an offer, checked at the moment of sending (Phase 3, owner
+ * decision 5). null whenever the offer must not be advertised: Offers switched off, the campaign not
+ * live (draft, paused, ended, scheduled, expired) or exhausted (limit, free-item allocation or budget),
+ * or a code offer with no public code that can still be used. The DM then goes without the offer line.
+ */
+export async function offerLinkFor(offerCampaignId: string | null | undefined, channel = "instagram", db: Q = getOrdersDbPool(), now = new Date()): Promise<string | null> {
+  if (!offerCampaignId) return null
+  try {
+    if (!(await switchOn("offers", db))) return null
+    const campaigns = await loadLiveCampaigns(db, now)
+    const c = campaigns.find((x) => x.id === offerCampaignId)
+    if (!c) return null
+    const usage = (await loadUsage(db, [c.id], { customerId: null, phone: null }, now)).get(c.id)
+    if (displayStatus(c, now, usage) !== "live") return null
+    const { rows: meta } = await db.query(`SELECT ref, utm_campaign FROM offers.campaigns WHERE id = $1::uuid`, [c.id])
+    const tag = meta[0]?.utm_campaign || meta[0]?.ref || null
+    if (c.access !== "code") return offerPageLink(meta[0].ref, { channel, utmCampaign: tag })
+    const { rows } = await db.query(
+      `SELECT k.code FROM offers.codes k
+        WHERE k.campaign_id = $1::uuid AND k.kind = 'public' AND k.customer_id IS NULL AND k.disabled_at IS NULL
+          AND (k.starts_at IS NULL OR k.starts_at <= $2) AND (k.ends_at IS NULL OR k.ends_at > $2)
+          AND (k.max_uses IS NULL OR k.max_uses > (SELECT count(*) FROM offers.redemptions r
+                 WHERE r.code_id = k.id AND (r.status = 'confirmed' OR (r.status = 'held' AND r.expires_at > $2))))
+        ORDER BY (k.channel = $3) DESC NULLS LAST, k.max_uses IS NULL DESC, k.created_at
+        LIMIT 1`,
+      [c.id, now, channel]
+    )
+    return rows.length ? shareLink(rows[0].code, { channel, utmCampaign: tag }) : null
+  } catch {
+    return null
   }
 }

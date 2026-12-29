@@ -42,15 +42,23 @@ import { OrderAttention1732400000000 } from "../../../migrations/1732400000000-O
 import { ProductionPlanning1733800000000 } from "../../../migrations/1733800000000-ProductionPlanning"
 import { OffersAndStock1733900000000 } from "../../../migrations/1733900000000-OffersAndStock"
 import { OffersPhase21734000000000 } from "../../../migrations/1734000000000-OffersPhase2"
+import { OffersPhase31734100000000 } from "../../../migrations/1734100000000-OffersPhase3"
 import { applyCartCredit, getCartCredit, releaseCartCredit } from "../../wallet/cart-credit"
 import { getEffectiveConfig } from "../../wallet/reward-config"
 import { PRANAJIVA_HOMEPAGE_HAMPERS_SQL } from "../../pranajiva/homepage-migration-sql"
 import { getOrdersDbPool } from "../../orders/db"
-import { addItem, attachOffers, CartError, getCart } from "../../orders/cart"
+import { addItem, attachOffers, CartError, claimCart, getCart } from "../../orders/cart"
 import { markOrderPaid, OrderError, placeOrder } from "../../orders/order"
 import { moveOrderStatus } from "../../orders/ops"
-import { createDraft, getOfferSettings, marginCheck, publish, report, saveDraft, saveOfferSettings, setStatus, simulate } from "../admin"
-import { loadUsage, offersForCart, publicOfferByRef, publicOffers, releaseRedemptions } from "../store"
+import {
+  codeReport, createCodes, createDraft, disableCodes, getOfferSettings, listCodes, marginCheck, publish, report, saveDraft,
+  saveOfferSettings, setStatus, simulate,
+} from "../admin"
+import { merchantPromotions } from "../merchant"
+import {
+  applyCode, linkTarget, loadUsage, offerLinkFor, offersForCart, publicOfferByRef, publicOffers, releaseRedemptions, removeCode,
+  resetCodeAttempts,
+} from "../store"
 import { grantPermission, requirePermission, revokePermission } from "../../ops-auth"
 import { adjustStock, recordCounts, recordDispatch, recordReturn, savePackaging, saveVariantControls, setSwitch } from "../../stock"
 import { availabilityRules, forgetAvailabilityRules } from "../../stock/availability"
@@ -87,7 +95,8 @@ dbDescribe("offers and stock (throwaway Postgres)", () => {
     c = new Client({ connectionString: url })
     await c.connect()
     await c.query(`
-      DROP SCHEMA IF EXISTS orders, pranajiva, offers, ops_auth, baker_network CASCADE;
+      DROP SCHEMA IF EXISTS orders, pranajiva, offers, ops_auth, baker_network, seo, wallet, support CASCADE;
+      DROP TABLE IF EXISTS customer CASCADE;
       DROP TABLE IF EXISTS product_variant_money_amount, money_amount, product_variant, product, product_collection, product_images, image CASCADE;
       CREATE TABLE product_collection (id varchar PRIMARY KEY, handle varchar, metadata jsonb, deleted_at timestamptz);
       CREATE TABLE product (id varchar PRIMARY KEY, handle varchar, title varchar, thumbnail varchar, status varchar, collection_id varchar, metadata jsonb, deleted_at timestamptz);
@@ -151,6 +160,8 @@ dbDescribe("offers and stock (throwaway Postgres)", () => {
 
     await new OffersAndStock1733900000000().up(runner)
     await new OffersPhase21734000000000().up(runner)
+    /* Deploy order: deploy.sh applies migrations before the new code serves, so Phase 3 is in place from the start. */
+    await new OffersPhase31734100000000().up(runner)
     await q(`UPDATE orders.attention_settings SET payment_pending_minutes = 30 WHERE brand = 'pranajiva'`)
   })
 
@@ -779,6 +790,256 @@ dbDescribe("offers and stock (throwaway Postgres)", () => {
       expect((await q(`SELECT draft_rules, live_version_id FROM offers.campaigns WHERE id = $1`, [campaignId]))[0]).toEqual(ubtanRulesBefore)
       await setStatus({ actorEmail: OWNER, id: campaignId, to: "live" })
       await setSwitch({ actorEmail: OWNER, key: "offers", enabled: false })
+    })
+  })
+
+  describe("Phase 3", () => {
+    const OIL = { conditions: [{ type: "product_in_cart", productHandles: ["tila-oil"], minQty: 1 }], reward: { type: "money_off", kind: "percent", percentBps: 1000, scope: "qualifying", per: "order", maxPerOrder: null, capPaise: null } }
+    const S = { name: "Glow code", title: "10% off Tila Oil", terms: "One per order.", estShippingPaise: 8000 }
+    let codeCamp = ""
+    let ubtanBefore: unknown = null
+
+    const oilCart = async (customerId: string | null = null) => {
+      /* One active cart per customer: an earlier test's cart is set aside, as abandoning would. */
+      if (customerId) await q(`UPDATE orders.carts SET status = 'abandoned' WHERE customer_id = $1 AND status = 'active'`, [customerId])
+      const cartId = await newCart(customerId)
+      await addItem({ cartId, kind: "catalogue", refId: "v_oil", qty: 1 })
+      return cartId
+    }
+    const offersOf = async (cartId: string, phone = "9876543210") => {
+      const cart = await attachOffers((await getCart(cartId))!, { phone })
+      const none = { applied: [], gifts: [], choices: [], near: [], skipped: [], signature: "", codes: undefined }
+      return { ...(cart.offers ?? none), discountPaise: cart.discountPaise }
+    }
+    const apply = (cartId: string, code: string, extra: Record<string, unknown> = {}) =>
+      applyCode({ cartId, brand: "pranajiva", code, source: "typed", ...extra } as any)
+    const paidOrder = async (customerId: string | null, phone: string, daysAgo: number) => {
+      const [{ id: cart }] = await q(`INSERT INTO orders.carts (customer_id, brand, status) VALUES ($1, 'pranajiva', 'ordered') RETURNING id`, [customerId])
+      const [o] = await q(
+        `INSERT INTO orders.orders (cart_id, customer_id, brand, subtotal_paise, delivery_paise, credit_applied_paise, payable_paise, address, payment_status, status, created_at)
+         VALUES ($1, $2, 'pranajiva', 40000, 0, 0, 40000, $3, 'paid', 'delivered', now() - ($4 || ' days')::interval) RETURNING id`,
+        [cart, customerId, JSON.stringify(address(phone)), String(daysAgo)]
+      )
+      await q(`INSERT INTO orders.order_items (order_id, kind, ref_id, title, qty, unit_price_paise) VALUES ($1, 'catalogue', 'v_oil', 'Tila Oil', 1, 40000)`, [o.id])
+      return o.id as string
+    }
+
+    beforeAll(async () => {
+      ubtanBefore = (await q(`SELECT draft_rules, live_version_id, status FROM offers.campaigns WHERE id = $1`, [campaignId]))[0]
+      await q(`
+        CREATE TABLE customer (id text PRIMARY KEY, phone text, first_name text, last_name text, deleted_at timestamptz);
+        CREATE SCHEMA seo; CREATE TABLE seo.order_exclusions (order_id uuid, restored_at timestamptz);
+        CREATE SCHEMA wallet; CREATE TABLE wallet.referrals (customer_id text, referred_by_customer_id text, brand text, created_at timestamptz DEFAULT now());
+        CREATE SCHEMA support; CREATE TABLE support.sample_requests (brand text, customer_id text, phone text, delivered_at timestamptz, cancelled_at timestamptz);
+        INSERT INTO baker_network.ops_users VALUES ('helper@test.in', true);
+        ALTER TABLE product_variant ADD COLUMN IF NOT EXISTS sku varchar;
+        UPDATE product_variant SET sku = 'PJ-' || upper(substr(id, 3));
+        INSERT INTO customer VALUES ('cus_a', '+91 9000000101', 'Asha', 'K', NULL), ('cus_b', '9000000102', 'Bina', NULL, NULL), ('cus_new', '9000000103', 'Nita', NULL, NULL), ('cus_back', '9000000104', NULL, NULL, NULL);
+      `)
+      await setSwitch({ actorEmail: OWNER, key: "offers", enabled: true })
+      resetCodeAttempts()
+    })
+
+    afterAll(async () => {
+      await setSwitch({ actorEmail: OWNER, key: "offers", enabled: false })
+    })
+
+    it("the migration is additive: every existing campaign stays automatic and off Google; no Instagram table needed", async () => {
+      const rows = await q(`SELECT DISTINCT access, merchant_promotion FROM offers.campaigns`)
+      expect(rows).toEqual([{ access: "automatic", merchant_promotion: false }])
+      expect((await q(`SELECT draft_rules, live_version_id, status FROM offers.campaigns WHERE id = $1`, [campaignId]))[0]).toEqual(ubtanBefore)
+      /* Running it twice changes nothing. */
+      await new OffersPhase31734100000000().up(runner)
+    })
+
+    it("codes only for code offers; a code offer is never indexed", async () => {
+      const { id } = await createDraft({ actorEmail: STAFF, ref: "glow-code", settings: { ...S, seoIndexable: true }, rules: OIL })
+      codeCamp = id
+      await expect(createCodes({ actorEmail: STAFF, campaignId: id, kind: "public", code: "GLOW10" })).rejects.toMatchObject({ code: "not_code" })
+      await saveDraft({ actorEmail: STAFF, id, settings: { ...S, seoIndexable: true, access: "code" }, rules: OIL })
+      expect((await q(`SELECT access, seo_indexable FROM offers.campaigns WHERE id = $1`, [id]))[0]).toEqual({ access: "code", seo_indexable: false })
+      const made = await createCodes({ actorEmail: STAFF, campaignId: id, kind: "public", code: "glow-10", channel: "instagram" })
+      expect(made.codes[0].code).toBe("GLOW10")
+      expect(made.codes[0].link).toBe("https://pranajiva.in/o/GLOW10?ch=instagram&utm_source=instagram&utm_medium=social&utm_campaign=glow-code")
+      await expect(createCodes({ actorEmail: STAFF, campaignId: id, kind: "public", code: "GLOW10" })).rejects.toMatchObject({ code: "code_taken" })
+      expect((await createCodes({ actorEmail: STAFF, campaignId: id, kind: "single_use", count: 3, prefix: "PJ" })).codes).toHaveLength(3)
+      await expect(createCodes({ actorEmail: STAFF, campaignId: id, kind: "assigned", customerIds: ["cus_a", "cus_nobody"] })).rejects.toThrow(/could not be found/)
+      expect((await createCodes({ actorEmail: STAFF, campaignId: id, kind: "assigned", customerIds: ["cus_a"] })).codes).toHaveLength(1)
+      await publish({ actorEmail: OWNER, id })
+      /* Live now: adding codes needs the publish permission (helper has none). */
+      await expect(createCodes({ actorEmail: "helper@test.in", campaignId: id, kind: "single_use", count: 1 })).rejects.toThrow()
+      expect(await publicOffers()).not.toEqual(expect.arrayContaining([expect.objectContaining({ ref: "glow-code" })]))
+    })
+
+    it("without a code the offer is invisible; with it the discount applies and the code is shown", async () => {
+      const cartId = await oilCart()
+      expect((await offersOf(cartId)).applied).toEqual([])
+      await apply(cartId, "glow 10", { channel: "Instagram", source: "link" })
+      const ev = await offersOf(cartId)
+      expect(ev.discountPaise).toBe(4000)
+      expect(ev.codes).toEqual([expect.objectContaining({ code: "GLOW10", status: "applied" })])
+      await removeCode(cartId, "GLOW10")
+      expect((await offersOf(cartId)).discountPaise).toBe(0)
+    })
+
+    it("wrong, unknown and other-brand codes all get the same answer, and failures are rate-limited", async () => {
+      const cartId = await oilCart()
+      for (const bad of ["NOPE1234", "??", "GLOW1"]) await expect(apply(cartId, bad)).rejects.toThrow("That code is not valid.")
+      await expect(applyCode({ cartId, brand: "crossfriend", code: "GLOW10", source: "typed" })).rejects.toThrow("That code is not valid.")
+      for (let i = 0; i < 7; i++) await apply(cartId, `WRONG${i}A`).catch(() => undefined)
+      await expect(apply(cartId, "GLOW10")).rejects.toMatchObject({ code: "too_many_codes" })
+      resetCodeAttempts()
+      await apply(cartId, "GLOW10")
+    })
+
+    it("a single-use code: two carts race, one order gets it, the other is told and still orders at full price", async () => {
+      const [one] = (await listCodes(codeCamp)).filter((k) => k.kind === "single_use")
+      const a = await oilCart()
+      const b = await oilCart()
+      await apply(a, one.code)
+      await apply(b, one.code)
+      const sigA = await shownSignature(a, "9000000201")
+      const sigB = await shownSignature(b, "9000000202")
+      const first = await place(a, "cus_race_a", sigA, "razorpay", "9000000201")
+      expect(first.discountPaise).toBe(4000)
+      await expect(place(b, "cus_race_b", sigB, "razorpay", "9000000202")).rejects.toMatchObject({ code: "offers_changed" })
+      const bOffers = await offersOf(b, "9000000202")
+      expect(bOffers.codes?.[0]).toEqual(expect.objectContaining({ status: "inactive", message: "This code has already been used." }))
+      const second = await place(b, "cus_race_b", bOffers.signature, "razorpay", "9000000202")
+      expect(second.discountPaise).toBe(0)
+      const [r] = await q(`SELECT code_id::text, channel FROM offers.redemptions WHERE order_id = $1`, [first.id])
+      expect(r.code_id).toBe(one.id)
+    })
+
+    it("an assigned code: a guest is asked to sign in, another account is refused, the owner gets it; sign-in carries it over", async () => {
+      const [mine] = (await listCodes(codeCamp)).filter((k) => k.kind === "assigned")
+      expect(mine.customerName).toBe("Asha K")
+      const guest = await oilCart()
+      await apply(guest, mine.code)
+      expect((await offersOf(guest)).codes?.[0]).toEqual(expect.objectContaining({ status: "waiting", message: "Sign in at checkout to use this code." }))
+      const other = await oilCart("cus_b")
+      await apply(other, mine.code)
+      expect((await offersOf(other, "9000000102")).codes?.[0]?.message).toBe("This code belongs to another account.")
+      /* Asha already has a cart of her own: signing in merges the guest cart into it, code included. */
+      const hers = await oilCart("cus_a")
+      const merged = await claimCart({ cartId: guest, customerId: "cus_a" })
+      expect(merged.id).toBe(hers)
+      const ev = await offersOf(hers, "9000000101")
+      expect(ev.codes).toEqual([expect.objectContaining({ code: mine.code, status: "applied" })])
+      /* Both carts held one oil; merged, 10% of two. */
+      expect(ev.discountPaise).toBe(8000)
+    })
+
+    it("a code that expires after the cart was shown: told before paying, then placed without it", async () => {
+      const cartId = await oilCart()
+      await apply(cartId, "GLOW10")
+      const sig = await shownSignature(cartId, "9000000301")
+      await q(`UPDATE offers.codes SET ends_at = now() - interval '1 minute', starts_at = NULL WHERE code = 'GLOW10'`)
+      await expect(place(cartId, "cus_exp", sig, "razorpay", "9000000301")).rejects.toMatchObject({ code: "offers_changed" })
+      const now = await offersOf(cartId, "9000000301")
+      expect(now.codes?.[0]).toEqual(expect.objectContaining({ status: "inactive", message: "This code has expired." }))
+      expect((await place(cartId, "cus_exp", now.signature, "razorpay", "9000000301")).discountPaise).toBe(0)
+      await q(`UPDATE offers.codes SET ends_at = NULL WHERE code = 'GLOW10'`)
+    })
+
+    it("first order: a past paid order on the same mobile counts, even under another account", async () => {
+      const { id } = await createDraft({ actorEmail: OWNER, ref: "first-oil", settings: { name: "First order", title: "15% off your first order", estShippingPaise: 8000, combinable: true }, rules: { ...OIL, reward: { ...OIL.reward, percentBps: 1500 }, audience: [{ type: "first_order" }] } })
+      await publish({ actorEmail: OWNER, id })
+      const guest = await oilCart()
+      expect((await offersOf(guest)).near).toEqual(expect.arrayContaining([expect.objectContaining({ message: "Sign in at checkout to check this offer." })]))
+      const fresh = await oilCart("cus_new")
+      expect((await offersOf(fresh, "9000000103")).applied.map((a) => a.ref)).toContain("first-oil")
+      await paidOrder("cus_old_account", "9000000104", 40)
+      const back = await oilCart("cus_back")
+      const ev = await offersOf(back, "9000000104")
+      expect(ev.applied.map((a) => a.ref)).not.toContain("first-oil")
+      expect(ev.near.map((n) => n.ref)).not.toContain("first-oil")
+      /* A test order (excluded in OPS) does not make anyone a returning customer. */
+      const testOrder = await paidOrder("cus_new", "9000000103", 5)
+      expect((await offersOf(fresh, "9000000103")).applied.map((a) => a.ref)).not.toContain("first-oil")
+      await q(`INSERT INTO seo.order_exclusions (order_id) VALUES ($1)`, [testOrder])
+      expect((await offersOf(fresh, "9000000103")).applied.map((a) => a.ref)).toContain("first-oil")
+      await setStatus({ actorEmail: OWNER, id, to: "ended" })
+    })
+
+    it("the simulator tests a code and a real customer's history, writing nothing", async () => {
+      const before = await q(`SELECT count(*)::int AS n FROM offers.redemptions`)
+      const sim = await simulate({ id: codeCamp, items: [{ variantId: "v_oil", qty: 1 }], code: "NOPE1234" })
+      expect(sim.codeNote).toMatch(/not a code of this campaign/)
+      expect(sim.evaluation!.discountPaise).toBe(0)
+      const ok = await simulate({ id: codeCamp, items: [{ variantId: "v_oil", qty: 1 }], code: "glow10" })
+      expect(ok.evaluation!.discountPaise).toBe(4000)
+      const any = await simulate({ id: codeCamp, items: [{ variantId: "v_oil", qty: 1 }] })
+      expect(any.codeNote).toMatch(/as if the shopper has/)
+      const as = await simulate({ id: codeCamp, items: [{ variantId: "v_oil", qty: 1 }], code: "GLOW10", customerId: "cus_back" })
+      expect(as.customer).toEqual(expect.objectContaining({ paidOrders: 1 }))
+      expect(await q(`SELECT count(*)::int AS n FROM offers.redemptions`)).toEqual(before)
+    })
+
+    it("report by code and channel, with new and returning buyers; switching codes off works by code or batch", async () => {
+      const cartId = await oilCart("cus_back")
+      await apply(cartId, "GLOW10", { channel: "instagram", source: "link" })
+      const order = await place(cartId, "cus_back", await shownSignature(cartId, "9000000104"), "cod", "9000000104")
+      expect(order.discountPaise).toBe(4000)
+      const rep = await codeReport(codeCamp)
+      const glow = rep.byCode.find((r) => r.code === "GLOW10")!
+      expect(glow).toEqual(expect.objectContaining({ channel: "instagram", orders: 1, newBuyers: 0, returningBuyers: 1, discountPaise: 4000 }))
+      expect(rep.byChannel.find((r) => r.channel === "instagram")?.orders).toBe(1)
+      expect(rep.total.orders).toBeGreaterThanOrEqual(1)
+      const listed = await listCodes(codeCamp)
+      expect(listed.find((k) => k.code === "GLOW10")?.orders).toBe(1)
+      const batch = listed.find((k) => k.kind === "single_use")!.batchId!
+      expect((await disableCodes({ actorEmail: OWNER, campaignId: codeCamp, batchId: batch })).disabled).toBe(3)
+      const spare = (await listCodes(codeCamp)).filter((k) => k.kind === "single_use" && k.orders === 0)[0]
+      const c2 = await oilCart()
+      await expect(apply(c2, spare.code)).rejects.toThrow("That code is not valid.")
+    })
+
+    it("shared links land on the product; unknown codes land on the offers page", async () => {
+      expect(await linkTarget("glow10")).toEqual({ path: "/shop/tila-oil" })
+      expect(await linkTarget("NOPE1234")).toEqual({ path: "/offers" })
+      expect(await linkTarget("<script>")).toEqual({ path: "/offers" })
+    })
+
+    it("Instagram: the offer link is given only while the offer runs", async () => {
+      expect(await offerLinkFor(codeCamp)).toBe("https://pranajiva.in/o/GLOW10?ch=instagram&utm_source=instagram&utm_medium=social&utm_campaign=glow-code")
+      await setStatus({ actorEmail: OWNER, id: codeCamp, to: "paused" })
+      expect(await offerLinkFor(codeCamp)).toBeNull()
+      await setStatus({ actorEmail: OWNER, id: codeCamp, to: "live" })
+      await q(`UPDATE offers.campaigns SET total_limit = 1 WHERE id = $1`, [codeCamp])
+      expect(await offerLinkFor(codeCamp)).toBeNull()
+      await q(`UPDATE offers.campaigns SET total_limit = NULL WHERE id = $1`, [codeCamp])
+      expect(await offerLinkFor(null)).toBeNull()
+    })
+
+    it("Merchant Center: only ticked, running, expressible offers are listed; reasons for the rest", async () => {
+      expect((await merchantPromotions()).rows).toEqual([])
+      const end = new Date(Date.now() + 20 * 86_400_000).toISOString()
+      await saveDraft({ actorEmail: OWNER, id: codeCamp, settings: { ...S, access: "code", merchantPromotion: true, endsAt: end }, rules: OIL })
+      let feed = await merchantPromotions()
+      /* GLOW10 is the one public, unlimited code (Asha's personal code and the switched-off batch do not count). */
+      expect(feed.rows[0].problems).toEqual([])
+      expect(feed.rows[0].listed).toBe(true)
+      expect(feed.promotions[0]).toEqual(expect.objectContaining({ offerType: "GENERIC_CODE", genericRedemptionCode: "GLOW10", percentOff: 10, productApplicability: "SPECIFIC_PRODUCTS" }))
+      await createCodes({ actorEmail: OWNER, campaignId: codeCamp, kind: "public", code: "GLOWTWO" })
+      feed = await merchantPromotions()
+      expect(feed.rows[0].problems.join(" ")).toMatch(/exactly one public/)
+      expect(feed.promotions).toEqual([])
+      await setStatus({ actorEmail: OWNER, id: codeCamp, to: "paused" })
+      expect((await merchantPromotions()).rows[0].problems[0]).toMatch(/paused/)
+      await setSwitch({ actorEmail: OWNER, key: "offers", enabled: false })
+      expect((await merchantPromotions()).rows[0].problems.join(" ")).toMatch(/switched off/)
+      await setSwitch({ actorEmail: OWNER, key: "offers", enabled: true })
+    })
+
+    it("CrossFriend carts never see codes; the Ubtan campaign is untouched", async () => {
+      const [cf] = await q(`INSERT INTO orders.carts (brand, status) VALUES ('crossfriend', 'active') RETURNING id`)
+      await expect(applyCode({ cartId: cf.id, brand: "crossfriend", code: "GLOW10", source: "typed" })).rejects.toThrow("That code is not valid.")
+      expect((await q(`SELECT draft_rules, live_version_id, status FROM offers.campaigns WHERE id = $1`, [campaignId]))[0]).toEqual(ubtanBefore)
+    })
+
+    it("down() is refused once an order has used a code", async () => {
+      await expect(new OffersPhase31734100000000().down(runner)).rejects.toThrow(/disable the codes/)
     })
   })
 

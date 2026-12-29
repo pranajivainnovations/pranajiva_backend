@@ -2,7 +2,11 @@ import type { MedusaRequest, MedusaResponse } from "@medusajs/medusa"
 
 import { isValidOpsServiceKey, OPS_SERVICE_KEY_HEADER } from "../../../../services/baker-portal/ops-service-auth"
 import {
+  codeReport,
+  createCodes,
   createDraft,
+  disableCodes,
+  listCodes,
   getOfferSettings,
   marginCheck,
   publish,
@@ -12,6 +16,7 @@ import {
   setStatus,
   simulate,
 } from "../../../../services/offers/admin"
+import { merchantPromotions } from "../../../../services/offers/merchant"
 import { validateRules, type OfferRules } from "../../../../services/offers/catalogue"
 import { OfferError } from "../../../../services/offers/store"
 import { PermissionError } from "../../../../services/ops-auth"
@@ -24,9 +29,13 @@ import { getOrdersDbPool } from "../../../../services/orders/db"
  * here, so the permission checks and the audit log cannot be gone round. Every call names the person
  * (actorEmail), checked against OPS users and permissions in services/ops-auth.
  *
- * Actions: create, save, publish, pause, resume, end, margin, simulate, report, settings, save_settings.
+ * Actions: create, save, publish, pause, resume, end, margin, simulate, report, settings, save_settings,
+ * and (Phase 3) codes, codes_create, codes_disable, code_report, merchant.
  */
-const ACTIONS = ["create", "save", "publish", "pause", "resume", "end", "margin", "simulate", "report", "settings", "save_settings"] as const
+const ACTIONS = [
+  "create", "save", "publish", "pause", "resume", "end", "margin", "simulate", "report", "settings", "save_settings",
+  "codes", "codes_create", "codes_disable", "code_report", "merchant",
+] as const
 
 export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<void> {
   if (!isValidOpsServiceKey(req.headers[OPS_SERVICE_KEY_HEADER] as string | undefined)) {
@@ -78,6 +87,8 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
             signedIn: Boolean(body.signedIn),
             paymentMethod: body.paymentMethod ?? null,
             deliveryPaise: body.deliveryPaise === null || body.deliveryPaise === undefined ? null : Number(body.deliveryPaise),
+            code: typeof body.code === "string" ? body.code : null,
+            customerId: typeof body.customerId === "string" && body.customerId ? body.customerId : null,
           })
         )
         return
@@ -89,6 +100,36 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
         return
       case "report":
         res.json(await report(id))
+        return
+      case "codes":
+        res.json({ codes: await listCodes(id) })
+        return
+      case "codes_create":
+        res.json(
+          await createCodes({
+            actorEmail,
+            campaignId: id,
+            kind: body.kind,
+            code: body.code ?? null,
+            prefix: body.prefix ?? null,
+            count: body.count ?? null,
+            customerIds: Array.isArray(body.customerIds) ? body.customerIds : null,
+            maxUses: body.maxUses ?? null,
+            channel: body.channel ?? null,
+            label: body.label ?? null,
+            startsAt: body.startsAt ?? null,
+            endsAt: body.endsAt ?? null,
+          })
+        )
+        return
+      case "codes_disable":
+        res.json(await disableCodes({ actorEmail, campaignId: id, codeIds: Array.isArray(body.codeIds) ? body.codeIds : [], batchId: body.batchId ?? null }))
+        return
+      case "code_report":
+        res.json(await codeReport(id))
+        return
+      case "merchant":
+        res.json({ rows: (await merchantPromotions()).rows })
         return
     }
   } catch (error) {

@@ -45,7 +45,7 @@ describe("validateRules", () => {
   it("explains what is missing in plain words", () => {
     expect(validateRules(emptyRules())).toEqual(expect.arrayContaining(["Choose which products qualify.", "Add at least one free item."]))
     expect(validateRules({ conditions: [], reward: { type: "nope" } })).toEqual(
-      expect.arrayContaining(["Add at least one condition (a product to buy, or a minimum spend).", "Choose a reward."])
+      expect.arrayContaining(["Add at least one condition (a product to buy, a minimum spend, or who the offer is for).", "Choose a reward."])
     )
   })
   it("refuses per-unit gifts without a product condition, and duplicates", () => {

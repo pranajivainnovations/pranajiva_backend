@@ -3,8 +3,8 @@ import { variantThumbnails } from "./variant-image"
 import { evaluatePrice, persistEvaluation } from "../pricing/pricing-engine"
 import { getCartCredit, quoteCartCredit } from "../wallet/cart-credit"
 import { getEffectiveConfig } from "../wallet/reward-config"
-import { offersForCart, recordCartDaily } from "../offers/store"
-import type { AppliedOffer, GiftChoice, GiftLine, NearOffer, SkippedOffer } from "../offers/evaluate"
+import { moveCartCodes, offersForCart, recordCartDaily } from "../offers/store"
+import type { AppliedOffer, CodeState, GiftChoice, GiftLine, NearOffer, SkippedOffer } from "../offers/evaluate"
 
 /**
  * The cart.
@@ -105,6 +105,8 @@ export interface CartOffers {
   skipped: SkippedOffer[]
   /** Sent back with the order; a mismatch means the offers changed and the customer is shown why. */
   signature: string
+  /** Phase 3: the codes this cart holds and what each did. Absent when the cart holds none. */
+  codes?: CodeState[]
 }
 
 type Client = {
@@ -634,6 +636,15 @@ export async function claimCart(input: { cartId: string; customerId: string }): 
       [cart.id, target]
     )
     await c.query(`UPDATE orders.cart_items SET cart_id = $2 WHERE cart_id = $1`, [cart.id, target])
+    /* Offer codes (Phase 3) travel with the lines. Under a savepoint: before the migration the table
+       does not exist, and that must never cost the sign-in. */
+    await c.query("SAVEPOINT move_codes")
+    try {
+      await moveCartCodes(c, cart.id, target)
+      await c.query("RELEASE SAVEPOINT move_codes")
+    } catch {
+      await c.query("ROLLBACK TO SAVEPOINT move_codes")
+    }
     await c.query(
       `UPDATE orders.carts SET status = 'abandoned', updated_at = now() WHERE id = $1`, [cart.id])
 
@@ -738,7 +749,7 @@ export async function attachOffers(cart: Cart, who?: { phone?: string | null }):
     items: cart.items,
     deliveryPaise: cart.deliveryPaise,
   })
-  if (!ev.applied.length && !ev.near.length && !ev.skipped.length) return { ...cart, offers: null }
+  if (!ev.applied.length && !ev.near.length && !ev.skipped.length && !ev.codes?.length) return { ...cart, offers: null }
   void recordCartDaily(cart.id, ev)
   return {
     ...withOfferTotals(cart, ev),
@@ -749,6 +760,7 @@ export async function attachOffers(cart: Cart, who?: { phone?: string | null }):
       near: ev.near,
       skipped: ev.skipped,
       signature: ev.signature,
+      ...(ev.codes?.length ? { codes: ev.codes } : {}),
     },
   }
 }
