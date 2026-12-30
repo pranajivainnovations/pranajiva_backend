@@ -218,11 +218,25 @@ export async function claimReferralCode(params: {
   const referrerCustomerId = await resolveCode(params.code)
   if (!referrerCustomerId) return { status: "unknown_code" }
 
+  /**
+   * Both order records. Ordering moved to orders.orders, and reading only the old Medusa table let a
+   * customer who had already bought on the new pipeline be "referred" — and their referrer paid for an
+   * order that came before the referral. Scoped to the brand being joined (a cake customer is still
+   * new to PranaJiva); cancelled orders and failed payments are not orders.
+   */
   const { rows } = await getWalletDbPool().query(
     `SELECT EXISTS (
-       SELECT 1 FROM public."order" WHERE customer_id = $1
+       SELECT 1 FROM public."order" o
+         LEFT JOIN public.sales_channel sc ON sc.id = o.sales_channel_id
+        WHERE o.customer_id = $1
+          AND (LOWER(sc.name) = $2
+               OR (LOWER(COALESCE(sc.name, '')) NOT IN ('pranajiva', 'crossfriend') AND $2 = 'crossfriend'))
+     ) OR EXISTS (
+       SELECT 1 FROM orders.orders oo
+        WHERE oo.customer_id = $1 AND oo.brand = $2
+          AND oo.status <> 'cancelled' AND oo.payment_status <> 'failed'
      ) AS ordered`,
-    [params.customerId]
+    [params.customerId, params.brand]
   )
   if (rows[0].ordered) return { status: "already_ordered" }
 

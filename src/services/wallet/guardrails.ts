@@ -1,6 +1,7 @@
 import type { Brand } from "./ledger"
 import {
   getEffectiveConfig,
+  referralRewardPaise,
   type EffectiveConfig,
   type Mechanic,
   type NewVersionInput,
@@ -84,12 +85,8 @@ export function stackingPreview(
     ? bpsOf(orderPaise, Number(cashback.params.rate_bps ?? 0))
     : 0
 
-  const referralPaise = referral?.isEnabled
-    ? Math.min(
-        bpsOf(orderPaise, Number(referral.params.rate_bps ?? 0)),
-        Number(referral.params.per_order_cap_paise ?? Number.MAX_SAFE_INTEGER)
-      )
-    : 0
+  /* Fixed or percentage — the same arithmetic the payout uses, so the preview cannot drift from it. */
+  const referralPaise = referral?.isEnabled ? referralRewardPaise(referral.params, orderPaise) : 0
 
   const marginPaise = bpsOf(orderPaise, marginBps)
   const totalIncentivePaise = promoPaise + cashbackPaise + referralPaise

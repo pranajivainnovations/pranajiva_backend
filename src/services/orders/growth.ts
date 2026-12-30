@@ -1,6 +1,7 @@
 import { getOrdersDbPool } from "./db"
 import { evaluateJoiningCash, isNotGranted, issueJoiningCash } from "../wallet/joining-cash"
 import { clawbackOrderRewards } from "../wallet/sweeper"
+import { getEffectiveConfig } from "../wallet/reward-config"
 import type { Brand } from "./cart"
 
 /**
@@ -144,6 +145,63 @@ export async function onOrderCancelled(orderId: string): Promise<void> {
     const detail = error instanceof Error ? error.message : String(error)
     console.error(`[orders/growth] clawback failed for order ${orderId}: ${detail}`)
   }
+}
+
+/**
+ * A refund was recorded. Takes back the referral reward when the order no longer qualifies.
+ *
+ * Only the referral reward: joining cash and cashback keep their existing behaviour on refunds, which
+ * this change was not asked to alter. Before the reward is paid nothing needs undoing — the payout
+ * reads the refund itself (an order refunded in full is no longer "paid", and the minimum is measured
+ * after refunds). After it is paid, a full refund, or a partial one that takes the goods below the
+ * minimum in force, reverses it. Credit already spent or expired is handled by the clawback policy
+ * (write it off, or carry a debt) — never by inventing an entry.
+ */
+export async function onOrderRefunded(orderId: string): Promise<void> {
+  try {
+    const db = getOrdersDbPool()
+    const { rows: grants } = await db.query(
+      `SELECT e.brand, e.pincode FROM wallet.entries e
+        WHERE e.order_id = $1 AND e.entry_type = 'referral_earn'
+          AND NOT EXISTS (SELECT 1 FROM wallet.entries r WHERE r.entry_type = 'reversal' AND r.source_entry_id = e.id)
+        LIMIT 1`,
+      [orderId]
+    )
+    if (!grants.length) return
+    const { rows } = await db.query(
+      `SELECT o.subtotal_paise, o.payment_status,
+              COALESCE((SELECT SUM(p.amount_paise) FROM orders.payment_entries p
+                         WHERE p.order_id = o.id AND p.kind = 'refund'), 0)::int AS refunded_paise
+         FROM orders.orders o WHERE o.id = $1::uuid`,
+      [orderId]
+    )
+    if (!rows.length) return
+    const config = await getEffectiveConfig(grants[0].brand, grants[0].pincode ?? null, "referral")
+    const minPaise = Number(config?.params?.min_order_paise ?? 0)
+    const left = Number(rows[0].subtotal_paise ?? 0) - Number(rows[0].refunded_paise ?? 0)
+    const reverse = rows[0].payment_status === "refunded" || left <= 0 || (minPaise > 0 && left < minPaise)
+    if (!reverse) return
+    const result = await clawbackOrderRewards(orderId, ["referral_earn"], "Friend's order refunded.")
+    if (result.grantsReversed > 0) {
+      console.log(
+        `[orders/growth] order ${orderId} refunded: referral reward reversed, ` +
+          `₹${(result.paiseReclaimed / 100).toFixed(2)} reclaimed, ₹${(result.paiseWrittenOff / 100).toFixed(2)} written off`
+      )
+    } else if (result.paiseWrittenOff > 0) {
+      /* Nothing left to take back: the referrer had already spent it or it had expired. No entry is
+         written for that — there is no money movement to record. */
+      console.log(`[orders/growth] order ${orderId} refunded: referral reward already spent or expired, nothing to reclaim`)
+    }
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    console.error(`[orders/growth] referral refund check failed for order ${orderId}: ${detail}`)
+  }
+}
+
+export function onOrderRefundedDetached(orderId: string): void {
+  void onOrderRefunded(orderId).catch(() => {
+    /* onOrderRefunded already logs. */
+  })
 }
 
 export function onOrderCancelledDetached(orderId: string): void {

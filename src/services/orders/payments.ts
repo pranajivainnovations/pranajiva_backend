@@ -3,7 +3,7 @@ import type { PoolClient } from "pg"
 import { getOrdersDbPool } from "./db"
 import { addAttentionNote } from "./attention"
 import { notifyOrderStatusDetached } from "./notify"
-import { onOrderPaidDetached } from "./growth"
+import { onOrderPaidDetached, onOrderRefundedDetached } from "./growth"
 
 /**
  * Sprint 8 Phase E — money that actually moved (orders.payment_entries).
@@ -247,6 +247,7 @@ export async function recordRefund(input: {
   } finally {
     client.release()
   }
+  onOrderRefundedDetached(order.id)
   await addAttentionNote(order.id, "payment", `Refunded ${rupees(amount)} on ${String(input.occurredOn)}${rzpRef ? ` (${rzpRef})` : ""}. Reason: ${reason}`, input.actorEmail || input.opsUserId).catch(() => {})
   return out
 }

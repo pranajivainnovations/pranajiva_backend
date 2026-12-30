@@ -4,6 +4,7 @@ import { getOrCreateCode } from "../../../services/wallet/referral-codes"
 import { getReferrer } from "../../../services/wallet/referrals"
 import { getReferralStanding } from "../../../services/wallet/referral-standing"
 import type { Brand } from "../../../services/wallet/ledger"
+import { evaluateMechanic } from "../../../services/wallet/limiters"
 
 /**
  * GET /store/referral — the signed-in customer's own code.
@@ -34,14 +35,17 @@ export async function GET(req: MedusaRequest, res: MedusaResponse): Promise<void
   const brand: Brand = req.query.brand === "pranajiva" ? "pranajiva" : "crossfriend"
 
   try {
-    const [code, referredBy, standing] = await Promise.all([
+    const [code, referredBy, standing, programme] = await Promise.all([
       getOrCreateCode(customerId),
       getReferrer(customerId),
       getReferralStanding({ referrerCustomerId: customerId, brand }),
+      referrerReward(brand),
     ])
 
     res.status(200).json({
       code,
+      /** What the referrer earns, from the configuration in force — null while the reward is not running. */
+      programme,
       /* Whether this customer arrived through somebody else's link. A boolean rather than the
          referrer's id: who referred you is not the customer's information to receive. */
       wasReferred: referredBy !== null,
@@ -68,5 +72,30 @@ export async function GET(req: MedusaRequest, res: MedusaResponse): Promise<void
   } catch (error) {
     console.error("[store/referral] failed", error)
     res.status(500).json({ error: "Could not load your referral code right now." })
+  }
+}
+
+/**
+ * The referrer's reward as configured, for the share box to state in real numbers. Null unless the
+ * reward would actually be paid today (global switch, brand switch, dates, budget, grant cap), so the
+ * site never promises credit that the payout would refuse.
+ */
+async function referrerReward(brand: Brand) {
+  try {
+    const verdict = await evaluateMechanic({ brand, pincode: null, mechanic: "referral", supplyAlreadyProven: true })
+    if (!verdict.allowed || !verdict.config) return null
+    const p = verdict.config.params
+    const num = (k: string) => (typeof p[k] === "number" ? (p[k] as number) : null)
+    return {
+      fixedPaise: num("reward_fixed_paise"),
+      rateBps: num("reward_fixed_paise") ? null : num("rate_bps"),
+      capPaise: num("reward_fixed_paise") ? null : num("per_order_cap_paise"),
+      minOrderPaise: num("min_order_paise"),
+      firstOrders: num("window_orders"),
+      holdDays: num("hold_days"),
+      expiryDays: num("expiry_days"),
+    }
+  } catch {
+    return null
   }
 }

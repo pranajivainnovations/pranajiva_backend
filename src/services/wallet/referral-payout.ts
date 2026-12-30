@@ -2,7 +2,7 @@ import { addressFingerprint } from "./address"
 import { getWalletDbPool } from "./db"
 import { grantCredit, type Brand } from "./ledger"
 import { evaluateMechanic } from "./limiters"
-import { getEffectiveConfig } from "./reward-config"
+import { getEffectiveConfig, referralRewardPaise } from "./reward-config"
 
 /**
  * Paying a referrer — GS-5.2.
@@ -34,43 +34,46 @@ import { getEffectiveConfig } from "./reward-config"
  * never recorded would start from zero and forgive everything that came before it.
  */
 
+/**
+ * Refer & Earn (Dec 2026) — what changed and why, in one place.
+ *
+ *  - Only a paid order pays. Delivery and payment are separate since Sprint 8: a cash order can be
+ *    delivered and never collected, and a refunded order stays "delivered". Both are refused here.
+ *  - Only orders placed after the referral was recorded count, and the rank is taken over every order
+ *    the friend placed with that brand (cancelled and failed-payment orders aside), in the order they
+ *    were placed. So "first order" means first order: an existing customer who somehow holds a
+ *    referral can never earn their referrer anything, and a small first order is not replaced by a
+ *    later, bigger one.
+ *  - The minimum is measured on the goods at shop price (before offer discounts, without delivery,
+ *    free gifts being ₹0 lines), less anything refunded. The reward itself is fixed or a percentage.
+ *  - Credit can expire, and a reward can be flagged for review without being refused.
+ *  - One sweep at a time (a session advisory lock), so two runs cannot both pass a monthly cap.
+ */
 const MECHANIC = "referral" as const
 
-/**
- * The widest window any configuration can ask for, from the field catalogue's own maximum.
- *
- * The candidate query cannot know which configuration applies to a given order — that depends on the
- * order's pincode, and resolving config per row inside SQL would mean the rules living in two places.
- * So the query is deliberately generous and the engine narrows it afterwards, using the
- * configuration actually in force for that scope.
- */
+/** The widest window any configuration can ask for, from the field catalogue's own maximum. */
 const MAX_WINDOW_ORDERS = 10
 
-/**
- * How far back a nightly run will look.
- *
- * Unpaid orders drop out of the candidate set as soon as they are paid, so the set stays small by
- * itself — but orders that are permanently ineligible, because referral was never switched on where
- * they were delivered, never drop out and would make every night's scan a little larger forever.
- *
- * Four months is far past any hold the catalogue permits (sixty days) plus a generous allowance for
- * a job that was broken and got fixed. Something older than this needs somebody to decide to pay it,
- * not a job quietly discovering it a year later.
- */
+/** How far back a run will look. Far past the longest hold (60 days) plus a broken-job allowance. */
 const LOOKBACK_DAYS = 120
 
+/** Any constant will do; every sweep must use the same one. */
+const SWEEP_LOCK = 4919302
+
 /**
- * What an order is worth for commission, in paise, or null if it cannot be determined.
+ * What an order is worth for referral purposes, read fresh at the moment of paying.
  *
- * Injected rather than computed here because every other service in this directory talks to Postgres
- * and nothing else, while an order's total exists only once Medusa's totals service has assembled it.
- * Keeping the dependency at the edge means this engine stays testable without a container, and the
- * one place that knows about Medusa is the job.
- *
- * Returning null skips the order rather than paying zero: an order whose value we could not read is
- * not an order worth nothing.
+ * `qualifyingPaise` is what the minimum is measured against; `valuePaise` is what a percentage reward
+ * is a percentage of; `paid` is whether the money is in (and not since refunded in full). Injected so
+ * this engine stays testable without Medusa, which only the job can reach.
  */
-export type OrderValueResolver = (orderId: string) => Promise<number | null>
+export interface OrderValue {
+  valuePaise: number
+  qualifyingPaise: number
+  paid: boolean
+}
+
+export type OrderValueResolver = (orderId: string) => Promise<OrderValue | null>
 
 export interface DuePayout {
   /** Who gets paid. */
@@ -78,7 +81,7 @@ export interface DuePayout {
   /** Whose order earned it. */
   refereeCustomerId: string
   orderId: string
-  /** Which of the referee's delivered orders this is — 1 for their first. */
+  /** Which of the friend's orders with this brand this is, by when it was placed — 1 for their first. */
   orderRank: number
   deliveredAt: Date
   pincode: string | null
@@ -87,7 +90,7 @@ export interface DuePayout {
 }
 
 export type PayoutOutcome =
-  | { paid: true; entryId: string; amountPaise: number; valuePaise: number }
+  | { paid: true; entryId: string; amountPaise: number; valuePaise: number; warnings: string[] }
   | { paid: false; reason: PayoutRefusal; explanation: string }
 
 export type PayoutRefusal =
@@ -95,6 +98,8 @@ export type PayoutRefusal =
   | "still_on_hold"
   | "mechanic_unavailable"
   | "no_order_value"
+  | "not_paid"
+  | "below_minimum"
   | "rounds_to_nothing"
   | "already_paid"
   /* GS-5.3 — the three that bound one person rather than one offer. */
@@ -104,16 +109,17 @@ export type PayoutRefusal =
 
 export type PayoutDecision =
   | { owed: false; reason: PayoutRefusal; explanation: string }
-  | { owed: true; amountPaise: number; valuePaise: number; configVersion: number }
+  | {
+      owed: true
+      amountPaise: number
+      valuePaise: number
+      configVersion: number
+      expiresAt: Date | null
+      /** Paid, but worth a person's look. Written on the ledger entry as "Review: …". */
+      warnings: string[]
+    }
 
-/**
- * Narrows these unions to their refusal.
- *
- * Written out because this project compiles without `strict`, and without strictNullChecks a plain
- * `if (!decision.owed)` does not narrow — the branch below it still sees both shapes and the compiler
- * rejects reading `reason`. The joining cash engine carries the same pair of guards for the same
- * reason; see isRefused there.
- */
+/** Narrowing guards: this project compiles without strictNullChecks, so `if (!d.owed)` does not narrow. */
 export function isNotOwed(
   decision: PayoutDecision
 ): decision is Extract<PayoutDecision, { owed: false }> {
@@ -127,45 +133,11 @@ export function isUnpaid(
 }
 
 /**
- * Which brand an order belongs to.
+ * Everything that might be owed, oldest delivery first.
  *
- * Read from the sales channel, which is the only place a Medusa order records which storefront it
- * came from. Matched on the channel's name rather than its id, because the ids differ between the
- * production database and any other, and a hardcoded id would silently stop matching in the one
- * place that is hardest to notice.
- *
- * Falls back to the brand on the referral edge when an order has no channel — which is true of
- * orders predating the second storefront. That is a documented approximation rather than a guess: it
- * pays at the rate of the brand the customer was referred to, which is the brand that made the offer.
- */
-function brandOfOrder(channelName: string | null, referralBrand: Brand): Brand {
-  if (channelName === "pranajiva") return "pranajiva"
-  if (channelName === "crossfriend") return "crossfriend"
-  return referralBrand
-}
-
-/**
- * Everything that might be owed, newest delivery last.
- *
- * ── Why the rank is computed before the unpaid filter ──────────────────────────────────────────
- * "The first three delivered orders" has to mean the first three, not the first three that happen to
- * be unpaid. Filtering out paid orders and then ranking would promote a fourth order into third
- * place the moment the third was paid, and the referrer would be paid on every order forever.
- *
- * ── What counts as delivered ───────────────────────────────────────────────────────────────────
- * On the Medusa pipeline: every baker working an order has marked it delivered, and at least one
- * has. A part-delivered order is not delivered — paying on it would pay before the customer has what
- * they ordered, which is the one thing the hold exists to prevent. Rejected assignments are excluded
- * from that test, because an order reassigned after a rejection would otherwise never qualify.
- *
- * On ours: the order's own status is `delivered`, moved by ops. One order, one state, no per-baker
- * arithmetic — the split assignment that made the test above necessary does not exist here.
- *
- * ── Why both are read ──────────────────────────────────────────────────────────────────────────
- * Ordering moved to orders.orders and this query did not follow it, so from the cutover every real
- * order became invisible to the referral payout and no referrer could be owed anything. Reading
- * both is not a transition state to tidy up later: the legacy orders are real deliveries that real
- * referrers were promised commission on, and dropping them would quietly cancel that debt.
+ * Legacy Medusa orders are still read: they are real deliveries that real referrers were promised
+ * commission on. That pipeline is closed, so only its delivered orders are known; its brand comes from
+ * the sales channel, falling back to the brand of the referral when the channel says neither.
  */
 export async function findDuePayouts(params: {
   at?: Date
@@ -184,72 +156,67 @@ export async function findDuePayouts(params: {
               ) = 0
           AND COUNT(*) FILTER (WHERE bo.delivered_at IS NOT NULL) > 0
      ),
-     /**
-      * Both pipelines, before anything is ranked.
-      *
-      * "The first three delivered orders" means the customer's first three, not the first three in
-      * whichever table we happened to look at — so the union has to come BEFORE the ROW_NUMBER. A
-      * customer who ordered twice on Medusa and once since the rebuild has a third order, not a
-      * first, and ranking per source would pay a referrer twice for the same position.
-      */
-     all_delivered AS (
+     all_orders AS (
        SELECT o.id            AS order_id,
               o.customer_id   AS referee,
               d.delivered_at,
               o.created_at,
               a.address_1, a.address_2, a.city, a.postal_code,
-              LOWER(sc.name)  AS channel
+              LOWER(sc.name)  AS channel,
+              (o.payment_status::text = 'captured') AS paid,
+              TRUE            AS delivered
          FROM legacy_delivered d
          JOIN public."order" o        ON o.id = d.order_id
          LEFT JOIN public.address a   ON a.id = o.shipping_address_id
          LEFT JOIN public.sales_channel sc ON sc.id = o.sales_channel_id
         WHERE o.canceled_at IS NULL
-          AND o.customer_id IS NOT NULL
-
+          AND o.customer_id IN (SELECT customer_id FROM wallet.referrals)
        UNION ALL
-
-       /**
-        * Orders from our own pipeline.
-        *
-        * Delivered is a status here rather than a baker's per-assignment mark, because ops moves the
-        * order itself and the event carries when. The address is a frozen copy on the order, so
-        * there is no join to an address table that could have been edited since.
-        */
        SELECT oo.id::text     AS order_id,
               oo.customer_id  AS referee,
-              COALESCE((
+              CASE WHEN oo.status = 'delivered' THEN COALESCE((
                 SELECT MAX(e.at) FROM orders.order_events e
                  WHERE e.order_id = oo.id AND e.status = 'delivered'
-              ), oo.updated_at) AS delivered_at,
+              ), oo.updated_at) END AS delivered_at,
               oo.created_at,
               oo.address->>'address_1' AS address_1,
               oo.address->>'address_2' AS address_2,
               oo.address->>'city'      AS city,
               oo.address->>'postal_code' AS postal_code,
-              oo.brand        AS channel
+              oo.brand        AS channel,
+              (oo.payment_status = 'paid') AS paid,
+              (oo.status = 'delivered')    AS delivered
          FROM orders.orders oo
-        WHERE oo.status = 'delivered'
-          AND oo.customer_id IS NOT NULL
+        WHERE oo.status <> 'cancelled'
+          AND oo.payment_status <> 'failed'
+          AND oo.customer_id IN (SELECT customer_id FROM wallet.referrals)
+     ),
+     mine AS (
+       SELECT k.*,
+              r.referred_by_customer_id AS referrer,
+              r.brand                   AS referral_brand,
+              r.created_at              AS referred_at,
+              CASE WHEN k.channel IN ('pranajiva', 'crossfriend') THEN k.channel ELSE r.brand END AS order_brand
+         FROM all_orders k
+         JOIN wallet.referrals r ON r.customer_id = k.referee
      ),
      ranked AS (
-       SELECT k.*,
-              ROW_NUMBER() OVER (
-                PARTITION BY k.referee
-                ORDER BY k.delivered_at, k.created_at
-              ) AS order_rank
-         FROM all_delivered k
+       SELECT m.*,
+              ROW_NUMBER() OVER (PARTITION BY m.referee ORDER BY m.created_at, m.order_id) AS order_rank
+         FROM mine m
+        WHERE m.order_brand = m.referral_brand
      )
-     SELECT r.referred_by_customer_id AS referrer,
-            r.brand                   AS referral_brand,
-            k.*
+     SELECT k.*
        FROM ranked k
-       JOIN wallet.referrals r ON r.customer_id = k.referee
       WHERE k.order_rank <= $1
+        AND k.delivered
+        AND k.paid
+        AND k.created_at >= k.referred_at
         AND k.delivered_at <= $2
         AND k.delivered_at >= $2::timestamptz - ($3 || ' days')::interval
         AND NOT EXISTS (
           SELECT 1 FROM wallet.entries e
-           WHERE e.customer_id = r.referred_by_customer_id
+           WHERE e.customer_id = k.referrer
              AND e.entry_type  = 'referral_earn'
              AND e.order_id    = k.order_id
         )
@@ -265,8 +232,7 @@ export async function findDuePayouts(params: {
     orderRank: Number(r.order_rank),
     deliveredAt: r.delivered_at,
     pincode: r.postal_code ?? null,
-    brand: brandOfOrder(r.channel, r.referral_brand),
-    /* Stamped so GS-5.3's per-address cap has something to count. See the header. */
+    brand: r.order_brand as Brand,
     addressHash: addressFingerprint({
       line1: r.address_1,
       line2: r.address_2,
@@ -326,23 +292,48 @@ async function earningsSoFar(params: {
   }
 }
 
+
 /**
- * What one candidate is worth, and whether it is owed yet.
+ * Whether the friend's delivery address is one the referrer has had their own orders sent to.
  *
- * Separated from the writing so the figure can be shown — in a preview, in a test — without a row
- * appearing anywhere, the same division the joining cash engine makes.
+ * Not a refusal: a parent referring a grown child, or flatmates, are genuine. It is the cheapest
+ * pattern of a self-referral, so it is always marked for a person to look at.
+ */
+async function sharesReferrerAddress(referrerCustomerId: string, addressHash: string | null): Promise<boolean> {
+  if (!addressHash) return false
+  const { rows } = await getWalletDbPool().query(
+    `SELECT oo.address->>'address_1' AS address_1, oo.address->>'address_2' AS address_2,
+            oo.address->>'city' AS city, oo.address->>'postal_code' AS postal_code
+       FROM orders.orders oo
+      WHERE oo.customer_id = $1
+     UNION
+     SELECT a.address_1, a.address_2, a.city, a.postal_code
+       FROM public."order" o JOIN public.address a ON a.id = o.shipping_address_id
+      WHERE o.customer_id = $1`,
+    [referrerCustomerId]
+  )
+  return rows.some(
+    (r) =>
+      addressFingerprint({ line1: r.address_1, line2: r.address_2, city: r.city, postalCode: r.postal_code }) ===
+      addressHash
+  )
+}
+
+const rupees = (paise: number) => `₹${(paise / 100).toFixed(2)}`
+
+/**
+ * What one candidate is worth, and whether it is owed yet. Writes nothing, so it can be shown in a
+ * preview or a test without a row appearing anywhere.
  */
 export async function evaluatePayout(
   due: DuePayout,
-  valuePaise: number | null,
+  value: OrderValue | null,
   at: Date = new Date()
 ): Promise<PayoutDecision> {
   const config = await getEffectiveConfig(due.brand, due.pincode, MECHANIC)
-
-  const windowOrders = Number(config?.params?.window_orders ?? 0)
-  const holdDays = Number(config?.params?.hold_days ?? 0)
-  const rateBps = Number(config?.params?.rate_bps ?? 0)
-  const capPaise = Number(config?.params?.per_order_cap_paise ?? 0)
+  const params = config?.params ?? {}
+  const windowOrders = Number(params.window_orders ?? 0)
+  const holdDays = Number(params.hold_days ?? 0)
 
   if (!windowOrders || due.orderRank > windowOrders) {
     return {
@@ -365,25 +356,15 @@ export async function evaluatePayout(
     }
   }
 
-  /**
-   * The switch, the budget and the grant cap — the same evaluator every mechanic goes through.
-   *
-   * Checked after the window and the hold on purpose: those two are properties of the order and
-   * cannot change, so an order that fails them should never have consumed a budget check. It is
-   * checked before the value is read because reading the value costs a round trip into Medusa, and
-   * there is no sense pricing a reward that is switched off.
-   */
+  /* The switch, the budget, the dates and the grant cap — the evaluator every mechanic goes through.
+     The order was delivered, so the supply readiness question has been answered. */
   const verdict = await evaluateMechanic({
     brand: due.brand,
     pincode: due.pincode,
     mechanic: MECHANIC,
     at,
-    /* The order was delivered; the readiness bar is asking a question that has been answered. The
-       switch, the budget, the end date and the grant cap all still apply — see the option's own
-       documentation for why this is not honouringPromise. */
     supplyAlreadyProven: true,
   })
-
   if (!verdict.allowed || !verdict.config) {
     return {
       owed: false,
@@ -392,7 +373,7 @@ export async function evaluatePayout(
     }
   }
 
-  if (valuePaise === null || !Number.isFinite(valuePaise) || valuePaise <= 0) {
+  if (!value || !Number.isFinite(value.valuePaise) || !Number.isFinite(value.qualifyingPaise)) {
     return {
       owed: false,
       reason: "no_order_value",
@@ -400,37 +381,46 @@ export async function evaluatePayout(
     }
   }
 
-  /* Floored, not rounded: a commission should never come out above the rate it advertises, and a
-     rate that sometimes pays a paise more than it says is a rate nobody can reconcile. */
-  const earned = Math.floor((valuePaise * rateBps) / 10_000)
-  const amountPaise = Math.min(earned, capPaise)
+  /* Re-read at the moment of paying: a refund can land between the candidate query and now. */
+  if (!value.paid) {
+    return {
+      owed: false,
+      reason: "not_paid",
+      explanation: "The order has not been paid in full, or has been refunded.",
+    }
+  }
 
+  const minPaise = Number(params.min_order_paise ?? 0)
+  if (minPaise > 0 && value.qualifyingPaise < minPaise) {
+    return {
+      owed: false,
+      reason: "below_minimum",
+      explanation:
+        `The friend's goods came to ${rupees(value.qualifyingPaise)} before discounts and after refunds; ` +
+        `the minimum is ${rupees(minPaise)}.`,
+    }
+  }
+
+  const amountPaise = referralRewardPaise(params, value.valuePaise)
   if (amountPaise <= 0) {
     return {
       owed: false,
       reason: "rounds_to_nothing",
-      explanation: `${rateBps} bps of ₹${(valuePaise / 100).toFixed(2)} is less than a paise.`,
+      explanation: `The reward on ${rupees(value.valuePaise)} comes to nothing.`,
     }
   }
 
   /**
-   * The caps that bound a person rather than an offer — GS-5.3.
-   *
-   * ── Why they are checked last ────────────────────────────────────────────────────────────────
-   * They need the amount, because "would this take them over ₹1,000 this year" is a question about
-   * the payment being considered and not about the customer in general. Checking earlier would mean
-   * either refusing somebody who is under the cap or computing the amount twice.
-   *
-   * ── Why a reward that would breach a cap is refused outright, not trimmed ────────────────────
-   * Paying ₹18 of a ₹40 reward because that is what is left under the annual cap produces a figure
-   * no referrer can reconcile against the rate they were told, and an explanation nobody wants to
-   * write. The cap is a limit on how many rewards somebody can earn, not a haircut on each one.
+   * The caps that bound a person rather than an offer. A reward that would breach one is refused
+   * outright, not trimmed: a part-payment matches no rate the referrer was told.
    */
-  const addressCap = config?.params?.max_per_address
-  const monthlyCap = config?.params?.monthly_cap_paise
-  const annualCap = config?.params?.annual_cap_paise
+  const addressCap = params.max_per_address
+  const addressWarnAt = params.address_warn_at
+  const monthlyCap = params.monthly_cap_paise
+  const annualCap = params.annual_cap_paise
+  const warnings: string[] = []
 
-  if (addressCap != null || monthlyCap != null || annualCap != null) {
+  if (addressCap != null || addressWarnAt != null || monthlyCap != null || annualCap != null) {
     const earned = await earningsSoFar({
       referrerCustomerId: due.referrerCustomerId,
       brand: due.brand,
@@ -447,46 +437,56 @@ export async function evaluatePayout(
           `this address, and the limit is ${addressCap}.`,
       }
     }
-
     if (monthlyCap != null && earned.monthPaise + amountPaise > Number(monthlyCap)) {
       return {
         owed: false,
         reason: "monthly_cap_reached",
         explanation:
-          `₹${(earned.monthPaise / 100).toFixed(2)} earned in the last 30 days; another ` +
-          `₹${(amountPaise / 100).toFixed(2)} would pass the ₹${(Number(monthlyCap) / 100).toFixed(2)} monthly limit.`,
+          `${rupees(earned.monthPaise)} earned in the last 30 days; another ` +
+          `${rupees(amountPaise)} would pass the ${rupees(Number(monthlyCap))} monthly limit.`,
       }
     }
-
     if (annualCap != null && earned.yearPaise + amountPaise > Number(annualCap)) {
       return {
         owed: false,
         reason: "annual_cap_reached",
         explanation:
-          `₹${(earned.yearPaise / 100).toFixed(2)} earned in the last year; another ` +
-          `₹${(amountPaise / 100).toFixed(2)} would pass the ₹${(Number(annualCap) / 100).toFixed(2)} annual limit.`,
+          `${rupees(earned.yearPaise)} earned in the last year; another ` +
+          `${rupees(amountPaise)} would pass the ${rupees(Number(annualCap))} annual limit.`,
       }
+    }
+    if (addressWarnAt != null && due.addressHash && earned.addressRewards + 1 >= Number(addressWarnAt)) {
+      warnings.push(`reward ${earned.addressRewards + 1} this referrer has earned from one delivery address.`)
     }
   }
 
-  return { owed: true, amountPaise, valuePaise, configVersion: verdict.config.version }
+  if (await sharesReferrerAddress(due.referrerCustomerId, due.addressHash)) {
+    warnings.push("the friend's delivery address is one the referrer has ordered to.")
+  }
+
+  const expiryDays = Number(params.expiry_days ?? 0)
+  return {
+    owed: true,
+    amountPaise,
+    valuePaise: value.valuePaise,
+    configVersion: verdict.config.version,
+    expiresAt: expiryDays > 0 ? new Date(at.getTime() + expiryDays * 86_400_000) : null,
+    warnings,
+  }
 }
 
 /**
  * Pays one candidate.
  *
- * ── Why a second payment cannot happen ─────────────────────────────────────────────────────────
- * Not because this checked first — it does check, and the check is a race. The unique index on
- * (customer_id, entry_type, order_id) is what makes it true: a second insert for the same referrer
- * and order does nothing and returns no row, whether it arrives a millisecond or a month later, from
- * this job or from a backfill somebody runs by hand.
+ * A second payment cannot happen: the unique index on (customer_id, entry_type, order_id) makes a
+ * second insert for the same referrer and order do nothing, whoever runs it and whenever.
  */
 export async function payReferral(
   due: DuePayout,
-  valuePaise: number | null,
+  value: OrderValue | null,
   at: Date = new Date()
 ): Promise<PayoutOutcome> {
-  const decision = await evaluatePayout(due, valuePaise, at)
+  const decision = await evaluatePayout(due, value, at)
   if (isNotOwed(decision)) {
     return { paid: false, reason: decision.reason, explanation: decision.explanation }
   }
@@ -500,6 +500,8 @@ export async function payReferral(
     orderId: due.orderId,
     configVersion: decision.configVersion,
     addressHash: due.addressHash,
+    expiresAt: decision.expiresAt,
+    reason: decision.warnings.length ? `Review: ${decision.warnings.join(" Also: ")}` : null,
   })
 
   if (!entry) {
@@ -515,6 +517,7 @@ export async function payReferral(
     entryId: entry.id,
     amountPaise: decision.amountPaise,
     valuePaise: decision.valuePaise,
+    warnings: decision.warnings,
   }
 }
 
@@ -524,17 +527,19 @@ export interface SweepResult {
   paidPaise: number
   /** Counted by reason, so a night where nothing paid still says why. */
   skipped: Record<string, number>
+  /** Rewards paid but marked for review. */
+  flagged: number
   failures: number
+  /** True when another sweep held the lock and this one did nothing. */
+  alreadyRunning?: boolean
 }
 
 /**
  * One pass over everything that has come due.
  *
- * ── Why one failure does not stop the sweep ────────────────────────────────────────────────────
- * A single unreadable order, a referrer whose account has gone, a configuration somebody saved
- * halfway — any of these can throw for one candidate, and letting it end the run would mean one bad
- * row holding up every other payout indefinitely. Each is counted and the sweep continues; a
- * candidate that failed is still a candidate tomorrow, because nothing about it has been written.
+ * One failure does not stop the sweep; a candidate that failed is still a candidate tomorrow, because
+ * nothing about it has been written. Only one sweep runs at a time: the caps and the budget are read
+ * and then written, and two overlapping runs could each pass a check that together they break.
  */
 export async function sweepReferralPayouts(params: {
   resolveOrderValue: OrderValueResolver
@@ -542,38 +547,39 @@ export async function sweepReferralPayouts(params: {
   limit?: number
 }): Promise<SweepResult> {
   const at = params.at ?? new Date()
-  const due = await findDuePayouts({ at, limit: params.limit })
+  const result: SweepResult = { considered: 0, paid: 0, paidPaise: 0, skipped: {}, flagged: 0, failures: 0 }
 
-  const result: SweepResult = {
-    considered: due.length,
-    paid: 0,
-    paidPaise: 0,
-    skipped: {},
-    failures: 0,
-  }
-
-  for (const candidate of due) {
+  const lock = await getWalletDbPool().connect()
+  try {
+    const { rows } = await lock.query(`SELECT pg_try_advisory_lock($1) AS got`, [SWEEP_LOCK])
+    if (!rows[0]?.got) return { ...result, alreadyRunning: true }
     try {
-      /* The value is read per candidate rather than in one batch, because most candidates are
-         refused by the window or the hold before the value is ever needed and batching would fetch
-         an order total for every one of them. */
-      const value = await params.resolveOrderValue(candidate.orderId)
-      const outcome = await payReferral(candidate, value, at)
-
-      if (isUnpaid(outcome)) {
-        result.skipped[outcome.reason] = (result.skipped[outcome.reason] ?? 0) + 1
-      } else {
-        result.paid += 1
-        result.paidPaise += outcome.amountPaise
+      const due = await findDuePayouts({ at, limit: params.limit })
+      result.considered = due.length
+      for (const candidate of due) {
+        try {
+          const value = await params.resolveOrderValue(candidate.orderId)
+          const outcome = await payReferral(candidate, value, at)
+          if (isUnpaid(outcome)) {
+            result.skipped[outcome.reason] = (result.skipped[outcome.reason] ?? 0) + 1
+          } else {
+            result.paid += 1
+            result.paidPaise += outcome.amountPaise
+            if (outcome.warnings.length) result.flagged += 1
+          }
+        } catch (error) {
+          result.failures += 1
+          console.error(
+            `[wallet] referral payout failed for order ${candidate.orderId}: ` +
+              `${error instanceof Error ? error.message : error}`
+          )
+        }
       }
-    } catch (error) {
-      result.failures += 1
-      console.error(
-        `[wallet] referral payout failed for order ${candidate.orderId}: ` +
-          `${error instanceof Error ? error.message : error}`
-      )
+    } finally {
+      await lock.query(`SELECT pg_advisory_unlock($1)`, [SWEEP_LOCK]).catch(() => {})
     }
+  } finally {
+    lock.release()
   }
-
   return result
 }

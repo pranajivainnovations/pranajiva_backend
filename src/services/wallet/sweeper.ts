@@ -149,7 +149,13 @@ export interface ClawbackResult {
  * money movement to record, and inventing a zero-value one would be a note dressed up as a
  * transaction. The amount is returned instead, so the caller can log it and reporting can show it.
  */
-export async function clawbackOrderRewards(orderId: string): Promise<ClawbackResult> {
+export async function clawbackOrderRewards(
+  orderId: string,
+  /** Which grants to undo. A cancellation undoes all three; a refund undoes only the referral reward. */
+  entryTypes: ("promo_grant" | "referral_earn" | "cashback_earn")[] = ["promo_grant", "referral_earn", "cashback_earn"],
+  /** What the reversal says. Cancellations have always said "Order refunded.", kept for them. */
+  reason = "Order refunded."
+): Promise<ClawbackResult> {
   const policy = await getClawbackPolicy()
   const pool = getWalletDbPool()
   const result: ClawbackResult = {
@@ -162,12 +168,12 @@ export async function clawbackOrderRewards(orderId: string): Promise<ClawbackRes
   const { rows: grants } = await pool.query(
     `SELECT id FROM wallet.entries
       WHERE order_id = $1
-        AND entry_type IN ('promo_grant', 'referral_earn', 'cashback_earn')
+        AND entry_type = ANY($2::text[])
         AND NOT EXISTS (
           SELECT 1 FROM wallet.entries r
            WHERE r.entry_type = 'reversal' AND r.source_entry_id = wallet.entries.id
         )`,
-    [orderId]
+    [orderId, entryTypes]
   )
 
   for (const g of grants) {
@@ -193,6 +199,18 @@ export async function clawbackOrderRewards(orderId: string): Promise<ClawbackRes
       )
 
       const grant = rows[0]
+
+      /* Re-checked under the lock: a cancellation and a refund (or two refund entries) can reach the
+         same grant together, and both passed the scan above. Only the first may reverse it. */
+      const { rows: done } = await client.query(
+        `SELECT 1 FROM wallet.entries WHERE entry_type = 'reversal' AND source_entry_id = $1 LIMIT 1`,
+        [g.id]
+      )
+      if (done.length) {
+        await client.query("ROLLBACK")
+        continue
+      }
+
       const granted = Number(grant.amount_paise)
       const remaining = Number(grant.remaining_paise)
       const alreadySpent = granted - remaining
@@ -218,9 +236,9 @@ export async function clawbackOrderRewards(orderId: string): Promise<ClawbackRes
           orderId,
           g.id,
           alreadySpent > 0
-            ? `Order refunded. ${alreadySpent} paise of ${granted} had already been spent` +
+            ? `${reason} ${alreadySpent} paise of ${granted} had already been spent or had expired` +
               (policy === "write_off" ? " and is not being reclaimed." : " and is carried as a debt.")
-            : "Order refunded.",
+            : reason,
         ]
       )
 

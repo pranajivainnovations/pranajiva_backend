@@ -1,7 +1,7 @@
 import { getOrdersDbPool } from "../services/orders/db"
 import { OrderService, type ScheduledJobArgs, type ScheduledJobConfig } from "@medusajs/medusa"
 
-import { sweepReferralPayouts } from "../services/wallet/referral-payout"
+import { sweepReferralPayouts, type OrderValue } from "../services/wallet/referral-payout"
 
 /**
  * Pays referrers for orders whose return window has closed — GS-5.2.
@@ -50,29 +50,34 @@ export default async function payReferralCredit({ container }: ScheduledJobArgs)
      * leave it for tomorrow, rather than granting zero — which the ledger would refuse anyway — or
      * guessing at a figure that becomes somebody's credit.
      */
-    const resolveOrderValue = async (orderId: string): Promise<number | null> => {
-      /**
-       * Our own orders first, by the shape of the id.
-       *
-       * A uuid is never a Medusa id — those are `order_01...` — so this cannot mistake one pipeline
-       * for the other. Asking orderService for a uuid raises, and the catch below would log a
-       * warning and skip a payout somebody is actually owed, every night, for ever.
-       */
+    /**
+     * What an order is worth, read fresh for each candidate (see OrderValue).
+     *
+     * Ours: the goods are subtotal_paise (shop prices, free gifts at ₹0, delivery separate). The
+     * minimum is measured on that less refunds; a percentage reward on that less offer discounts and
+     * refunds. Credit the customer spent is not deducted — how they paid is not the referrer's business.
+     * Paid means payment_status "paid": a delivered cash order that was never collected is not.
+     */
+    const resolveOrderValue = async (orderId: string): Promise<OrderValue | null> => {
       if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(orderId)) {
         try {
           const { rows } = await getOrdersDbPool().query(
-            `SELECT o.subtotal_paise, o.delivery_paise,
-                    COALESCE((to_jsonb(o)->>'discount_paise')::int, 0) AS discount_paise
+            `SELECT o.subtotal_paise, o.payment_status,
+                    COALESCE((to_jsonb(o)->>'discount_paise')::int, 0) AS discount_paise,
+                    COALESCE((SELECT SUM(p.amount_paise) FROM orders.payment_entries p
+                               WHERE p.order_id = o.id AND p.kind = 'refund'), 0)::int AS refunded_paise
                FROM orders.orders o WHERE o.id = $1::uuid`,
             [orderId]
           )
           if (!rows.length) return null
-          /* Subtotal already excludes delivery here, so there is nothing to subtract — the goods
-             are the goods. Credit the customer spent is deliberately NOT deducted: the referrer
-             earned a commission on an order of that size, and how the customer paid for it is not
-             their business. */
-          /* Offer discounts are not value the referrer brought in; free gifts are ₹0 lines already. */
-          return Math.max(0, Number(rows[0].subtotal_paise ?? 0) - Number(rows[0].discount_paise ?? 0))
+          const goods = Number(rows[0].subtotal_paise ?? 0)
+          const refunded = Number(rows[0].refunded_paise ?? 0)
+          const discount = Number(rows[0].discount_paise ?? 0)
+          return {
+            qualifyingPaise: Math.max(0, goods - refunded),
+            valuePaise: Math.max(0, goods - discount - refunded),
+            paid: rows[0].payment_status === "paid",
+          }
         } catch (error) {
           logger.warn(
             `[wallet] could not read the value of order ${orderId} for a referral payout: ` +
@@ -83,16 +88,14 @@ export default async function payReferralCredit({ container }: ScheduledJobArgs)
       }
 
       try {
-        /* No select or relations, matching the refund subscriber, which reads `total` the same way
-           and is the one piece of this that production has already exercised. Totals are computed
-           rather than stored, so narrowing the select is how you end up with an undefined total. */
+        /* Legacy Medusa order. No select or relations: totals are computed, and narrowing the select
+           is how you end up with an undefined total. */
         const order = await orderService.retrieve(orderId)
-
         const total = Number(order.total ?? 0)
         const shipping = Number(order.shipping_total ?? 0)
         if (!Number.isFinite(total)) return null
-
-        return Math.max(0, total - (Number.isFinite(shipping) ? shipping : 0))
+        const goods = Math.max(0, total - (Number.isFinite(shipping) ? shipping : 0))
+        return { valuePaise: goods, qualifyingPaise: goods, paid: String(order.payment_status) === "captured" }
       } catch (error) {
         logger.warn(
           `[wallet] could not read the value of order ${orderId} for a referral payout: ` +
@@ -130,6 +133,9 @@ export default async function payReferralCredit({ container }: ScheduledJobArgs)
       )
     }
 
+    if (result.flagged > 0) {
+      logger.warn(`[wallet] ${result.flagged} referral reward(s) paid and marked "Review:" in the wallet history`)
+    }
     if (result.failures > 0) {
       logger.warn(
         `[wallet] ${result.failures} referral payout(s) could not be written; they retry tomorrow`

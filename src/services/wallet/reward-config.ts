@@ -177,24 +177,39 @@ export const FIELDS: Record<Mechanic, FieldSpec[]> = {
       help: "Removes the refuse-delivery abuse path, where a cash order is rejected at the door after the reward has been earned." },
   ],
 
+  /**
+   * The referrer's reward. Either a fixed amount or a share of the order, never both — the validator
+   * refuses a brand default that is switched on and states neither, and any version that states both.
+   * Everything else bounds who qualifies (minimum order, first N orders, hold) and how much one person
+   * can accumulate.
+   */
   referral: [
-    { key: "rate_bps", label: "Rate", unit: "bps", required: true, min: 1, max: 2000,
-      help: "Share of order value paid to the referrer. A percentage rather than a flat fee, so the referrer cares whether the person they brought actually buys." },
-    { key: "per_order_cap_paise", label: "Cap per order", unit: "paise", required: true, min: 1,
-      help: "The most any single order can pay a referrer, whatever its value." },
+    { key: "reward_fixed_paise", label: "Fixed reward", unit: "paise", required: false, min: 1,
+      help: "A flat amount per qualifying order, whatever its size. Leave empty to pay a percentage instead — set one or the other, not both." },
+    { key: "rate_bps", label: "Rate", unit: "bps", required: false, min: 1, max: 2000,
+      help: "Share of order value paid to the referrer, used only when no fixed reward is set. Order value is the goods after offer discounts and refunds, without delivery." },
+    { key: "per_order_cap_paise", label: "Cap per order", unit: "paise", required: false, min: 1,
+      help: "The most a percentage reward can pay on one order. Required with a rate; not used with a fixed reward." },
+    { key: "min_order_paise", label: "Minimum qualifying order", unit: "paise", required: false, min: 1,
+      help: "The friend's goods at shop price — before offer discounts, without delivery or free gifts, less anything refunded — must reach this. Leave empty for no minimum." },
     { key: "window_orders", label: "Paid on first N orders", unit: "count", required: true, min: 1, max: 10,
-      help: "How many of the referee's delivered orders earn the referrer anything." },
+      help: "How many of the friend's orders can earn the referrer anything. 1 means only their first order, and only if that order qualifies — a small first order is not replaced by a later one." },
     { key: "hold_days", label: "Hold after delivery", unit: "days", required: true, min: 0, max: 60,
-      help: "Days past delivery before credit is granted, so a return does not leave a reward already spent." },
-    { key: "max_per_address", label: "Rewards per delivery address", unit: "count",
-      required: false, min: 1, max: 20,
-      help: "How many referral rewards may be earned from deliveries to one address. The cheap attack is a ring of accounts ordering to the same flat; this is what bounds it. Raise it for a hostel or an office, knowing what it permits." },
+      help: "Days past delivery before credit is granted, so a return does not leave a reward already spent. The order must also be fully paid." },
+    { key: "expiry_days", label: "Credit expires in", unit: "days", required: false, min: 1, max: 365,
+      help: "Days from the day the reward is credited. Leave empty for credit that never expires." },
+    { key: "max_per_address", label: "Hard limit: rewards per delivery address", unit: "count",
+      required: false, min: 1, max: 50,
+      help: "Refuses a reward once one referrer has earned this many from deliveries to one address. Leave empty so shared homes, hostels and offices are not refused — use the review flag below instead." },
+    { key: "address_warn_at", label: "Flag for review from reward number", unit: "count",
+      required: false, min: 1, max: 50,
+      help: "Still pays, but marks the reward \"Review:\" in the customer's wallet history once a referrer earns this many from one delivery address. A friend delivering to an address the referrer has ordered to is always flagged." },
     { key: "monthly_cap_paise", label: "Most one referrer can earn a month", unit: "paise",
       required: false, min: 1,
       help: "Stops a single account accumulating faster than it can plausibly be worth. Leave empty for no monthly limit." },
     { key: "annual_cap_paise", label: "Most one referrer can earn a year", unit: "paise",
       required: false, min: 1,
-      help: "The outer bound on one person's referral earnings. Around ₹1,000 is the spec's working figure. Leave empty for no annual limit." },
+      help: "The outer bound on one person's referral earnings. Leave empty for no annual limit." },
   ],
 
   cashback: [
@@ -455,7 +470,31 @@ export function validateParams(
     }
   }
 
+  if (mechanic === "referral") problems.push(...referralRewardProblems(params, requireAll))
   return problems
+}
+
+/**
+ * The referrer's reward is a fixed amount OR a percentage with a cap. Both at once would leave the
+ * payout guessing which was meant; neither, on a version that is switched on, would pay nothing while
+ * looking configured. A switched-off draft may be incomplete, like every other mechanic.
+ */
+function referralRewardProblems(params: Record<string, unknown>, requireAll: boolean): string[] {
+  const has = (k: string) => params[k] !== undefined && params[k] !== null
+  if (has("reward_fixed_paise") && has("rate_bps")) return ["Choose a fixed reward or a rate, not both."]
+  if (has("rate_bps") && !has("per_order_cap_paise")) return ["A rate needs a cap per order."]
+  if (requireAll && !has("reward_fixed_paise") && !has("rate_bps")) return ["Set a fixed reward or a rate."]
+  return []
+}
+
+/** What one qualifying order pays a referrer under these parameters. Floored: never above the stated rate. */
+export function referralRewardPaise(params: Record<string, unknown>, valuePaise: number): number {
+  const fixed = Number(params.reward_fixed_paise ?? 0)
+  if (fixed > 0) return fixed
+  const rate = Number(params.rate_bps ?? 0)
+  const cap = Number(params.per_order_cap_paise ?? 0)
+  if (!rate || !cap || !(valuePaise > 0)) return 0
+  return Math.min(Math.floor((valuePaise * rate) / 10_000), cap)
 }
 
 export type ScopeMode = "all" | "selected"
